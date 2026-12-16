@@ -47,12 +47,14 @@ ELF：节表、DT_NEEDED、SONAME、RPATH/RUNPATH、动态符号数、NX/RELRO�
 ## re hex
 
 ```
-re hex 文件 [--base 0x08000000] [--to bin --out x.bin] [--fill 0xFF] [--force]
+re hex 文件 [--base 0x08000000] [--to bin|ihex --out x] [--fill 0xFF] [--force]
 ```
 
 Intel HEX / Motorola S-record：段表、范围、记录数、校验错误、空洞；可转成裸 BIN（空洞按 `--fill` 填，取值 0x00–0xFF）。
 `起始` 是启动地址记录（HEX 类型 05 的线性地址，类型 03 按 CS:IP 计算），**不是**向量表里的 Reset。
-映像有错误或为空时拒绝转 BIN；`--out` 已存在且没给 `--force` 也拒绝。
+`--to ihex` 把段表写回 Intel HEX（按各段绝对地址发类型 04 扩展线性地址记录），
+和 `--to bin` 一样要配 `--out`；hex→bin→ihex 往返段内容一致。
+映像有错误或为空时拒绝转换；`--out` 已存在且没给 `--force` 也拒绝。
 裸 BIN 需要 `--base`。
 
 ## re fw
@@ -111,12 +113,14 @@ re xref 文件 --at 0x0800161c [--deep] [--force] [--timeout 90]
 ## re decompile
 
 ```
-re decompile 文件 --at 0x08000114 [--sym 名字] [--base 0x08000000] [--timeout 300]
+re decompile 文件 --at 0x08000114 [--sym 名字] [--base 0x08000000] [--timeout 300] [--no-cache]
 ```
 
 Ghidra headless 反编译一个函数。固件按向量表推处理器（Cortex-M → `ARM:LE:32:Cortex`）并用 BinaryLoader 按基址装载。
 输入会先摊到干净路径再交给 Ghidra——路径里有空格/括号/中文也能跑（`analyzeHeadless.bat` 过 cmd 解析时会碎）。
 第一次跑要导入+分析，慢；超时用 `--timeout` 调，超时会连孙进程一起杀掉。
+结果按 (文件 sha256, 地址) 缓存到 `data_dir()/cache/<sha256>/`；同一文件同一函数第二次直接命中，
+`--json.note` 会标 `cache:命中`。`--no-cache` 强制重算；sha256 是键，文件一改自然隔离。
 
 ## re decompile-all
 
@@ -125,6 +129,17 @@ re decompile-all 文件 -o all.c [--base ...] [--timeout 900]
 ```
 
 一次导入分析，把所有函数反编译到一个 `.c`。结果先写到临时目录再复制到 `-o`，路径不干净也不影响 Ghidra。
+
+## re emu
+
+```
+re emu 文件 --at 0 [--steps 10] [--arch x64] [--base 0x1000] [--timeout 0]
+```
+
+用 Unicorn 模拟执行一段代码，回答"这个函数返回什么"：把文件映射到 `--base`，PC 从 `--at`（文件内偏移）开始，
+跑 `--steps` 条指令后报告关键寄存器与返回寄存器（x64:rax / x86:eax / arm64:x0 / arm:r0）。
+架构 `x86/x64/arm/arm64`。Unicorn 是可选依赖：缺了报 code=3 并给安装命令（`.venv\Scripts\pip install unicorn`），
+不影响其它命令。
 
 ## re diff
 
@@ -138,12 +153,14 @@ re diff A B
 ## re unpack
 
 ```
-re unpack 文件 [-o 目录] [--force]
+re unpack 文件 [-o 目录] [--force] [--recursive]
 ```
 
 支持：zip/jar/apk/ooxml、tar、gzip/xz/bz2/zstd、asar（校验条目哈希）、cab（expand）、msi（msiexec 管理安装）、7z/rar（需要 7z.exe）、PyInstaller CArchive、**UPX 壳的 PE**（调 `upx.exe -d`）。
 目标目录非空且没给 `--force` 会拒绝，避免覆盖。
 NSIS/Inno 这类自解压 PE 不在支持内：装 7-Zip 后用 `7z x`。
+`--recursive` 递归提取固件里嵌的文件系统/压缩包：本机有 binwalk 或 unblob 就用（binwalk 优先），
+都没有报 code=3 并给安装命令；走统一超时杀树。没有这些工具不影响其它剥包格式。
 
 ## re apk
 
@@ -208,10 +225,13 @@ Windows（ReadProcessMemory）。用 `PROCESS_QUERY_LIMITED_INFORMATION` 读进�
 
 ```
 re proto 抓包.bin --frame 16 [--max 8]
+re proto 抓包.bin --magic aa55 [--max 8]
+re proto 抓包.bin --varlen --frame 4 --len-offset 0 --len-size 2 --byteorder big
 ```
 
-按固定帧长切分，统计每个偏移的取值集合：恒定位压成区间、变化位压成区间，并打印前几帧的十六进制。
-尾部不足一帧的字节会明说被忽略。目前只支持定长分帧（变长/带同步字的协议先自己切好）。
+默认是定长分帧（`--frame` 必给），统计每个偏移的取值集合：恒定位压成区间、变化位压成区间，并打印前几帧的十六进制。
+显式开启可选模式：`--magic aa55` 按同步字切帧（同步字前的前导噪声丢弃）；`--varlen` 按长度字段切帧
+（`--frame` 是帧头长度，`--len-offset`/`--len-size`/`--byteorder` 指定长度字段）。三者互斥，优先级 magic > varlen > 定长。
 
 ## re doctor / re setup
 
@@ -238,19 +258,22 @@ re patch --plan 补丁.json [--dry-run] [--json]
 {"file": "副本.exe",
  "ops": [
    {"kind": "patch", "va": "0x43f766", "bytes": "ba 6a 57 00 00", "note": "改立即数（VA 不是文件偏移）"},
+   {"kind": "patch", "offset": "0x100", "asm": "mov eax, 1; ret", "note": "用可选 keystone 汇编asm"},
    {"kind": "patch", "va": "0x14001ebe0", "bytes": "b801000000c3", "note": "按 VA 改"},
    {"kind": "add_section", "name": ".pwre", "file": "cave.bin", "characteristics": "0x60000020"},
    {"kind": "detour", "at": "0x475224", "section": ".pwre", "code": "b802000000c3", "note": "判定恒返回 2"}
  ]}
 ```
 
-- 支持 PE / PE32+（add_section/detour）与 ELF（只支持 patch，按 offset/va 改字节，Android 的 .so 就走这条）。`offset` 与 `va` 二选一（都给按 offset），`va` 是**绝对地址**（ImageBase+RVA）。
+- 支持 PE / PE32+（add_section/detour，x86/x64）与 ELF（按 offset/va 改字节；**AArch64 ELF 还支持 detour**）。`offset` 与 `va` 二选一（都给按 offset），`va` 是**绝对地址**（ImageBase+RVA）。
+- `bytes` 字段可换成 `asm`：写汇编文本（`mov eax, 1; ret`）由可选 keystone-engine 汇编，与手抄 bytes 逐字节一致；缺 keystone 报 code=3 并给安装命令，不静默降级。asm 优先于 bytes（同时给会告警）。
 - `add_section` 追加到文件尾，同步 `NumberOfSections` / `SizeOfImage` / 节表项；头部放不下第 n+1 个节表项会直接报错。
 - `detour` 在 `at` 写 `E9 rel32`，把被覆盖的完整指令（用 capstone 找到 ≥5 字节边界）搬进洞，
   洞布局是 `code → 原始指令 → E9 回跳 at+N`，`at+5..at+N` 填 NOP。
+- ARM64 ELF 的 detour 写 4 字节 `B` 跳到文件尾代码洞，洞布局 `code → 重定位原指令 → B 回跳`；B/BL 相对跳转范围 ±128MB，超范围明确拒绝；ADRP+ADD 字面量池按新地址重定位，超 ±4GB 拒绝。
 - 全部改动先落内存、一次原子写回，然后重读逐条自检；`自检 通过` 才算完。
 - `--dry-run` 只演算不落盘，`changes` 与真实执行逐条一致。
-- 不支持：ARM64 跳板、RIP 相对指令的重定位、CheckSum/AuthentiCode（改了签名必然失效）。
+- 不支持：x86 RIP 相对指令重定位、CheckSum/AuthentiCode（改了签名必然失效）。shellcode 依赖的系统调用/未映射内存不是补丁模块能补的。
 
 ## re repack
 

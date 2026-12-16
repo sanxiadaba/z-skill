@@ -14,6 +14,7 @@ from pathlib import Path
 
 from . import labview, peres
 from .errors import ReError
+from .fread import read_limited
 from .out import emit, human_size
 
 RSRC_MAGIC = b"RSRC\r\n"
@@ -36,7 +37,8 @@ def add_parser(subparsers) -> None:
 
 def _load(path: Path) -> tuple[bytes, str]:
     """读文件；如果是 exe/dll，就把里面最大的 RSRC 资源当容器。"""
-    data = path.read_bytes()
+    # PE 资源树解析要整份文件（豁免截断）；有界读入只挡 OOM
+    data = read_limited(path)
     if data[:2] == b"MZ":
         try:
             rows = peres.list_resources(data)

@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from .detect import entropy, sniff
+from .fread import read_limited
 
 BLOCK = 4096
 
@@ -67,7 +68,9 @@ def _pe_structure(path: Path):
 
 def compare(a: Path, b: Path) -> tuple[list[str], dict]:
     ka, kb = sniff(a), sniff(b)
-    raw_a, raw_b = a.read_bytes(), b.read_bytes()
+    # 必须全字节分块读入、绝不截断：_blocks 按块比对，截断会把"尾巴不同"
+    # 误报成"相同"，静默给出错误结论。有界读入只挡 OOM，不改比对语义。
+    raw_a, raw_b = read_limited(a), read_limited(b)
     ranges = _blocks(raw_a, raw_b)
     changed = sum(end - start for start, end in ranges)
     total = max(len(raw_a), len(raw_b))

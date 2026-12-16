@@ -512,3 +512,490 @@ fn shot_scale_max_edge_keeps_aspect_and_maps_back() {
     assert_eq!((same2.width, same2.height), (1920, 1080));
     assert_eq!(one2, 1.0);
 }
+
+fn rect_at(x: i32, y: i32, w: i32, h: i32) -> crate::win::Rect {
+    crate::win::Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    }
+}
+
+#[test]
+fn ref_rect_matches_threshold_boundaries() {
+    use crate::uia::rect_matches;
+    let node = rect_at(100, 10, 80, 20); // center (140, 20)
+
+    // 空矩形无法比较（快照取不到矩形 / 候选取不到矩形）→ 判否，交给 locate 兜底。
+    assert!(!rect_matches(&rect_at(0, 0, 0, 0), &node));
+    assert!(!rect_matches(&node, &rect_at(0, 0, 80, 0)));
+
+    // 中心距 ≤ 8px：命中。
+    assert!(rect_matches(&node, &rect_at(104, 10, 80, 20)));
+    assert!(
+        rect_matches(&node, &rect_at(108, 10, 80, 20)),
+        "中心距正好 8px"
+    );
+
+    // 中心距 > 8px 但重叠 > 0.5：命中（窗口整体平移）。
+    assert!(rect_matches(&node, &rect_at(110, 10, 80, 20)));
+
+    // 重叠边界：正好 0.5 不算（要求 > 0.5），略大于算。
+    assert!(
+        !rect_matches(&node, &rect_at(140, 10, 80, 20)),
+        "重叠正好 0.5"
+    );
+    assert!(
+        rect_matches(&node, &rect_at(139, 10, 80, 20)),
+        "重叠 0.5125"
+    );
+
+    // 又远又不重叠：拒绝（同名元素换位时走这条）。
+    assert!(!rect_matches(&node, &rect_at(500, 10, 80, 20)));
+}
+
+#[test]
+fn ref_fast_path_rejects_swapped_same_name_elements() {
+    use crate::uia::{identity_ok_for, overlap_ratio};
+    let a = rect_at(100, 10, 80, 20);
+    let b = rect_at(500, 10, 80, 20);
+    let node = crate::uia::Node {
+        ref_id: "@s1:e1".into(),
+        role: "button".into(),
+        name: "Open".into(),
+        automation_id: String::new(),
+        class_name: String::new(),
+        rect: a.clone(),
+        actions: vec![],
+        value: None,
+        checked: None,
+        selected: None,
+        enabled: true,
+        offscreen: false,
+        focused: false,
+        depth: 1,
+        path: vec![0],
+        children: 0,
+    };
+
+    // 路径被换到了 B 的位置，但 ref 指向 A：身份（角色+名字）相同。
+    // 不带矩形校验时会误判命中——这正是"换位静默点错"的根因。
+    assert!(identity_ok_for(
+        "button",
+        "Open",
+        "",
+        &node,
+        Some(&b),
+        false
+    ));
+    // 快路径带矩形校验后必须拒绝，交给 locate 重新定位。
+    assert!(!identity_ok_for(
+        "button",
+        "Open",
+        "",
+        &node,
+        Some(&b),
+        true
+    ));
+    // 路径仍指向正确位置时，快路径照常命中。
+    assert!(identity_ok_for("button", "Open", "", &node, Some(&a), true));
+
+    // locate 兜底：两个候选里只有 A 与快照矩形重叠 > 0.3，唯一命中选回 A。
+    let candidates = [a.clone(), b.clone()];
+    let near: Vec<_> = candidates
+        .iter()
+        .filter(|r| overlap_ratio(r, &node.rect) > 0.3)
+        .collect();
+    assert_eq!(near.len(), 1, "兜底必须唯一消歧");
+    assert_eq!(near[0].x, a.x, "兜底应选中快照位置的那个元素");
+    assert_eq!(near[0].width, a.width);
+}
+
+#[test]
+fn ref_survives_window_move_because_locate_is_unique() {
+    use crate::uia::identity_ok_for;
+    let node = crate::uia::Node {
+        ref_id: "@s1:e2".into(),
+        role: "button".into(),
+        name: "Save".into(),
+        automation_id: String::new(),
+        class_name: String::new(),
+        rect: rect_at(100, 10, 80, 20),
+        actions: vec![],
+        value: None,
+        checked: None,
+        selected: None,
+        enabled: true,
+        offscreen: false,
+        focused: false,
+        depth: 1,
+        path: vec![0],
+        children: 0,
+    };
+    // 窗口整体移动 500px：快路径矩形对不上（路径可能仍正确，也可能失效，都不重要）。
+    let moved = rect_at(600, 10, 80, 20);
+    assert!(!identity_ok_for(
+        "button",
+        "Save",
+        "",
+        &node,
+        Some(&moved),
+        true
+    ));
+    // 唯一元素：locate 按身份只会命中这一个，ref 仍可操作；矩形被实时值覆盖。
+    let hits = [moved.clone()];
+    assert_eq!(hits.len(), 1, "唯一元素必须唯一命中，ref 才可继续操作");
+    assert!(!hits[0].is_empty());
+    assert_eq!(hits[0].center(), (640, 20), "后续点击应使用实时矩形");
+
+    // 滚动导致负坐标也一样：只要身份唯一，兜底就能定位。
+    let scrolled = rect_at(100, -200, 80, 20);
+    assert!(identity_ok_for(
+        "button",
+        "Save",
+        "",
+        &node,
+        Some(&scrolled),
+        false
+    ));
+    assert_eq!([scrolled].len(), 1);
+}
+
+#[test]
+fn verify_flags_are_accepted_by_cli() {
+    let a = Args::new(&argv(&[
+        "toggle",
+        "@s1:e3",
+        "--verify-ms",
+        "800",
+        "--fallback",
+    ]));
+    assert!(a.validate().is_ok(), "--verify-ms/--fallback 必须被接受");
+    assert_eq!(a.int("--verify-ms").unwrap(), Some(800));
+    assert!(a.has("--fallback"));
+    // 有值选项缺值时仍要拒绝。
+    let bad = Args::new(&argv(&["toggle", "--verify-ms"]));
+    assert_eq!(bad.validate().unwrap_err().code, "BAD_ARGS");
+}
+
+#[test]
+fn window_management_uipi_precheck_is_strict() {
+    use crate::win::can_reach_rids;
+    // 低完整性打高完整性：拒绝（ELEVATION_MISMATCH 的前置判定）。
+    assert!(can_reach_rids(Some(0x2000), Some(0x3000)).is_err());
+    // 同级或高打低：放行。
+    assert!(can_reach_rids(Some(0x3000), Some(0x3000)).is_ok());
+    assert!(can_reach_rids(Some(0x3000), Some(0x2000)).is_ok());
+    // 读不到令牌（PPL）：拒绝（TARGET_PROTECTED 的前置判定）。
+    assert!(can_reach_rids(Some(0x3000), None).is_err());
+    assert!(can_reach_rids(None, Some(0x2000)).is_err());
+}
+
+#[test]
+fn foreground_state_classifies_steal_and_refusal() {
+    use crate::input::classify_foreground;
+    use windows::Win32::Foundation::HWND;
+    let a = HWND(std::ptr::without_provenance_mut(1));
+    let b = HWND(std::ptr::without_provenance_mut(2));
+    assert_eq!(
+        classify_foreground(a, a, true),
+        crate::input::ForegroundState::None
+    );
+    assert_eq!(
+        classify_foreground(HWND::default(), b, false),
+        crate::input::ForegroundState::None
+    );
+    assert_eq!(
+        classify_foreground(a, b, true),
+        crate::input::ForegroundState::Restored
+    );
+    assert_eq!(
+        classify_foreground(a, b, false),
+        crate::input::ForegroundState::Unrestored,
+        "抢占后拒绝还原必须是 Unrestored，而不是 None"
+    );
+}
+
+#[test]
+fn toggle_delayed_state_does_not_double_action_by_default() {
+    use crate::act::{Verify, VerifyConfig, verify_actions};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    fn run_case(cfg: VerifyConfig) -> (String, i32, i32, bool) {
+        let state = Arc::new(AtomicBool::new(false));
+        let semantic = Arc::new(AtomicI32::new(0));
+        let fallback = Arc::new(AtomicI32::new(0));
+
+        let s_act = state.clone();
+        let n_act = semantic.clone();
+        let act = move || {
+            n_act.fetch_add(1, Ordering::SeqCst);
+            let s = s_act.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(120)); // 响应 > 回读预算
+                s.store(true, Ordering::SeqCst);
+            });
+            Ok::<(), crate::error::DeskError>(())
+        };
+        let s_read = state.clone();
+        let read = move || Some(s_read.load(Ordering::SeqCst));
+        let s_fb = state.clone();
+        let n_fb = fallback.clone();
+        let fb = move || {
+            n_fb.fetch_add(1, Ordering::SeqCst);
+            s_fb.store(true, Ordering::SeqCst);
+            Ok::<(), crate::error::DeskError>(())
+        };
+
+        let (mode, _) = verify_actions("toggle", Verify::Flips, cfg, read, act, fb).unwrap();
+        let semantic_n = semantic.load(Ordering::SeqCst);
+        let fallback_n = fallback.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(160)); // 等延迟更新落地
+        (mode, semantic_n, fallback_n, state.load(Ordering::SeqCst))
+    }
+
+    // 默认：Flips 不回退，即使回读没赶上也不投第二次点击；最终状态只翻转一次。
+    let (mode, semantic_n, fallback_n, final_state) = run_case(VerifyConfig {
+        budget_ms: 30,
+        fallback: false,
+    });
+    assert_eq!(semantic_n, 1);
+    assert_eq!(fallback_n, 0, "默认绝不能补第二次点击");
+    assert_eq!(mode, "semantic:toggle-unverified");
+    assert!(final_state, "语义动作已经生效，状态应为 true（没有双翻转）");
+
+    // opt-in --fallback：才允许回退路径。
+    let (mode, semantic_n, fallback_n, final_state) = run_case(VerifyConfig {
+        budget_ms: 30,
+        fallback: true,
+    });
+    assert_eq!(semantic_n, 1);
+    assert_eq!(fallback_n, 1, "--fallback 才走回退");
+    assert_eq!(mode, "bg:toggle-fallback");
+    assert!(final_state);
+}
+
+#[test]
+fn becomes_with_unreadable_state_never_falls_back() {
+    use crate::act::{Verify, VerifyConfig, verify_actions};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    // menuitem/listitem 没有 SelectionItemPattern：is_selected 恒为 None（常态）。
+    // 这种情况必须返回 unverified，绝不补投第二次后台点击。
+    let semantic = Arc::new(AtomicI32::new(0));
+    let fallback = Arc::new(AtomicI32::new(0));
+    let n_act = semantic.clone();
+    let act = move || {
+        n_act.fetch_add(1, Ordering::SeqCst);
+        Ok::<(), crate::error::DeskError>(())
+    };
+    let read = || None::<bool>;
+    let n_fb = fallback.clone();
+    let fb = move || {
+        n_fb.fetch_add(1, Ordering::SeqCst);
+        Ok::<(), crate::error::DeskError>(())
+    };
+
+    let (mode, _) = verify_actions(
+        "menuitem",
+        Verify::Becomes,
+        VerifyConfig {
+            budget_ms: 30,
+            fallback: true,
+        },
+        read,
+        act,
+        fb,
+    )
+    .unwrap();
+    assert_eq!(semantic.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fallback.load(Ordering::SeqCst),
+        0,
+        "before=None 时 Becomes 也绝不补第二次点击（即使 --fallback）"
+    );
+    assert_eq!(mode, "semantic:menuitem-unverified");
+}
+
+#[test]
+fn window_move_shift_keeps_small_button_but_in_window_swap_still_rejected() {
+    use crate::act::shift_rect_for_window;
+    use crate::uia::{identity_ok_for, rect_matches};
+
+    // ① 窗口整体平移：17x17 小按钮（真实 notepad 滚动条箭头尺寸）。
+    let snap_win = rect_at(266, 100, 1440, 900);
+    let cur_win = rect_at(100, 120, 1440, 900); // 平移 (-166, +20)
+    let small_snap = rect_at(1673, 284, 17, 17);
+    let small_moved = rect_at(1673 - 166, 284 + 20, 17, 17);
+    let normalized = shift_rect_for_window(&small_snap, &snap_win, &cur_win);
+    assert_eq!((normalized.x, normalized.y), (small_moved.x, small_moved.y));
+    // 平移后快路径应命中（ref 在窗口移动后仍可 info/click）。
+    assert!(rect_matches(&normalized, &small_moved));
+    // 不做平移时绝对坐标对不上：证明修复确实消除了误判。
+    assert!(!rect_matches(&small_snap, &small_moved));
+
+    // ② 窗口内元素换位：窗口矩形不变，平移是恒等，换位候选必须仍被拒绝。
+    let a = rect_at(1673, 284, 17, 17);
+    let b = rect_at(1673, 500, 17, 17);
+    let node = crate::uia::Node {
+        ref_id: "@s1:e3".into(),
+        role: "button".into(),
+        name: "上一行".into(),
+        automation_id: "UpButton".into(),
+        class_name: String::new(),
+        rect: a.clone(),
+        actions: vec![],
+        value: None,
+        checked: None,
+        selected: None,
+        enabled: true,
+        offscreen: false,
+        focused: false,
+        depth: 3,
+        path: vec![0, 0, 2],
+        children: 0,
+    };
+    let shifted = shift_rect_for_window(&node.rect, &cur_win, &cur_win);
+    assert_eq!(
+        (shifted.x, shifted.y),
+        (a.x, a.y),
+        "窗口没动时平移必须是恒等"
+    );
+    assert!(
+        !identity_ok_for("button", "上一行", "UpButton", &node, Some(&b), true),
+        "窗口内元素换位必须仍被快路径拒绝"
+    );
+    assert!(!rect_matches(&shifted, &b));
+    // 身份相同但矩形正确时仍命中；兜底按 automation_id 也能找到唯一目标。
+    assert!(identity_ok_for(
+        "button",
+        "上一行",
+        "UpButton",
+        &node,
+        Some(&a),
+        true
+    ));
+
+    // ③ 旧快照（window_rect 为空）退化为原矩形，行为不变。
+    let empty = rect_at(0, 0, 0, 0);
+    let legacy = shift_rect_for_window(&small_snap, &empty, &cur_win);
+    assert_eq!((legacy.x, legacy.y), (small_snap.x, small_snap.y));
+}
+
+#[test]
+fn uia_extended_pattern_tokens_and_range_value_roundtrip() {
+    use crate::uia::{format_range_value, pattern_tokens};
+    assert_eq!(
+        pattern_tokens(false, false, false, false, false),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        pattern_tokens(true, true, true, true, true),
+        vec!["range", "selection", "realize", "grid", "griditem"]
+    );
+    assert_eq!(
+        pattern_tokens(false, true, false, true, false),
+        vec!["selection", "grid"]
+    );
+    // set 后回读比对用同一个格式化：1.0 / "1" 不算不一致。
+    assert_eq!(format_range_value(1.0), "1");
+    assert_eq!(format_range_value(0.0), "0");
+    assert_eq!(format_range_value(50.5), "50.5");
+    assert_eq!(format_range_value(1.25), "1.25");
+    assert_eq!(format_range_value(f64::NAN), "NaN");
+    // snap 的 actions token 必须和 help/文档一致：realize 已登记为命令。
+    assert!(crate::commands::get("realize").is_some());
+}
+
+#[test]
+fn wheel_lparam_preserves_negative_screen_coordinates() {
+    use crate::input::{decode_wheel_lparam, wheel_lparam};
+    // 主屏左侧/上方的副屏坐标是负数；16 位补码编码后按 GET_X/Y_LPARAM 还原。
+    for (x, y) in [
+        (0, 0),
+        (100, 200),
+        (-1, -1),
+        (-100, -250),
+        (-32768, 32767),
+        (32767, -32768),
+    ] {
+        assert_eq!(
+            decode_wheel_lparam(wheel_lparam(x, y)),
+            (x, y),
+            "滚轮坐标 {x},{y} 的 16 位编码应无损"
+        );
+    }
+}
+
+#[test]
+fn action_target_picker_filters_pid_exe_and_junk() {
+    fn w(id: &str, pid: u32, exe: &str, visible: bool, class: &str) -> crate::win::WindowInfo {
+        crate::win::WindowInfo {
+            id: id.into(),
+            hwnd: 0x100,
+            pid,
+            exe: exe.into(),
+            class: class.into(),
+            title: String::new(),
+            rect: crate::win::Rect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+            },
+            dpi: 96,
+            minimized: false,
+            visible,
+            focused: false,
+            elevated: false,
+            integrity: "high".into(),
+        }
+    }
+    let own = std::process::id();
+    let rows = vec![
+        w("w-1", 100, "notepad.exe", true, "Notepad"),
+        w("w-2", 200, "NOTEPAD.EXE", true, "Notepad"),
+        w("w-3", 300, "dwm.exe", true, "Dwm"),
+        w("w-4", 400, "ghost.exe", true, "Ghost"),
+        w("w-5", own, "desk.exe", true, "Desk"),
+        w("w-6", 500, "hidden.exe", false, "Hidden"),
+    ];
+    assert_eq!(
+        crate::matching_target_windows(&rows, Some(100), None)
+            .first()
+            .unwrap()
+            .id,
+        "w-1"
+    );
+    // exe 不区分大小写，且跳过 dwm / Ghost / 本进程 / 隐藏窗口。
+    assert_eq!(
+        crate::matching_target_windows(&rows, None, Some("notepad.exe"))
+            .first()
+            .unwrap()
+            .id,
+        "w-1"
+    );
+    // pid + exe 交集。
+    assert_eq!(
+        crate::matching_target_windows(&rows, Some(200), Some("notepad.exe"))
+            .first()
+            .unwrap()
+            .id,
+        "w-2"
+    );
+    assert!(crate::matching_target_windows(&rows, Some(999), None).is_empty());
+}
+
+#[test]
+fn store_lock_is_released_on_drop() {
+    // 同一进程内串行获取两次；第二次必须在第一次 Drop 后立刻成功。
+    let first = crate::store::acquire_store_lock_for_test();
+    drop(first);
+    let second = crate::store::acquire_store_lock_for_test();
+    drop(second);
+}

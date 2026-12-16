@@ -59,10 +59,9 @@ One Edge, one bridge, many tabs.
 ## Live mode: the daily Edge profile
 
 `dshedge live` controls the persistent profile at `~/.dsh/browser/edge-daily` on
-port 9449. The profile is created on first use and keeps its own cookies, logins and
-extensions. The bridge never rewrites the profile path after creation, because Edge
-binds extension and sign-in settings to that path. No junction and no
-`--load-extension` are used.
+port 9449. The profile is created on first use and keeps its own cookies and logins.
+The bridge never rewrites the profile path after creation, because Edge binds
+sign-in settings to that path. No junction is used.
 
 ```powershell
 dshedge live ensure            # ensure daily Edge is running with CDP
@@ -84,8 +83,8 @@ dshedge live shot C:\temp\live.png
 - `dshedge stop --all` closes only the automation Edge; the daily Edge is untouched.
 - `edge://` pages are debuggable in live mode because the browser itself was started
   with CDP.
-- Never change `--user-data-dir` on a profile that already has extensions or a
-  signed-in account. Edge binds those settings to the profile path; changing it makes
+- Never change `--user-data-dir` on a profile that already has a signed-in account.
+  Edge binds those settings to the profile path; changing it makes
   Edge treat them as tampered and clear them. The original default profile was damaged
   this way and is kept only as a backup.
 
@@ -117,20 +116,25 @@ Prefix each command with `live` to target the daily browser (for example
 | Navigate | `dshedge open <url>` (alias `goto`), `back`, `forward`, `reload [--hard]`, `history` |
 | Window | `dshedge window [--maximize|--minimize|--normal] [--width px --height px]` |
 | Frames | `dshedge frames`; `eval/text/html/wait --frame <id|url>` |
+| Frame actions | `click/type/hover/scroll --frame <id|url>` (works with cross-origin frames) |
 | JavaScript | `dshedge eval "<expr>"`, `--file script.js`, `--frame <id|url>` |
 | Read page | `dshedge snapshot`, `text [sel]`, `html [sel]` |
 | Screenshot | `dshedge shot [path] [--full] [--selector sel]` |
-| Click | `dshedge click "<selector>"` (or `--x/--y`) |
-| Type | `dshedge type "<selector>" "<text>" [--clear] [--submit]` |
+| Click | `dshedge click "<selector|eN>" [--force|--allow-covered] [--timeout ms]` (or `--x/--y`) |
+| Type | `dshedge type "<selector|eN>" "<text>" [--clear] [--submit]` |
 | Keys | `dshedge press "Control+a"`, `press "Enter"` |
-| Wait | `dshedge wait "<selector>"`, `wait --fn "<expr>"` |
+| Wait | `dshedge wait "<selector|eN>"`, `wait --fn "<expr>"` |
+| Expect | `dshedge expect "<selector|eN>" [--text s] [--value v] [--visible] [--timeout ms]` |
 | Console | `dshedge console [--clear] [--level error]` |
 | Network | `dshedge net [--clear] [--filter api]`, `body <requestId>` |
+| Trace | `dshedge trace start`, `trace stop`, `trace show [file]` (local JSON + HTML) |
 | Raw CDP | `dshedge cdp Page.navigate '{"url":"..."}'` |
 | DevTools | `dshedge devtools --open` |
 | State | `cookies`, `storage`, `dialog`, `downloads`, `pdf` |
 
-Target a specific tab with `--tab <id|url-substring|title-substring|index>`. Prefer a
+Target a specific tab with `--tab <id|url-substring|title-substring|index>`. Use
+`--session <id>` to give a CLI client its own remembered active tab (soft isolation:
+one Edge still has a single real foreground tab). Prefer a
 URL substring or a full tab id: the numeric index is positional and shifts when tabs
 are opened or closed. Add `--json` to any command for a machine-readable envelope.
 For multi-line JS or expressions containing shell metacharacters, use
@@ -144,10 +148,28 @@ Resolution order, in one string:
 - Text: `text=Sign in` (exact, then shortest containing element)
 - XPath: `xpath=//button[contains(., "Save")]`
 - Shadow DOM: `my-app >>> button.primary`
+- ARIA: `role=button`, `label=Username`, `placeholder=Name`, `testid=sign-in`
 
 Prefer `text=` or role-like attributes over brittle nth-child chains. If an element
 is covered by an overlay, `click` reports `covered`; use `--force` only when the
-overlay is decorative, otherwise close the overlay first.
+overlay is decorative (it calls `el.click()`), or `--allow-covered` for a coordinate
+click that ignores occlusion, otherwise close the overlay first. All three actions
+auto-wait for the element to be visible, enabled, stable and hit-testable; raise
+`--timeout` when a page renders controls late.
+
+`snapshot` annotates actionable nodes with `[uid=eN]` refs. Pass that ref directly to
+`click`, `type`, `hover` or `wait` (for example `dshedge click e12`), or resolve it
+read-only with `dshedge snapshot e12`. Refs are bound to one document generation:
+after any navigation (including in-page links, back/forward and reload) an old ref
+fails with `STALE_REF`; take a new snapshot.
+
+`expect` is the retrying assertion: it reuses the same actionability wait and then
+polls until the expected text/value holds, failing with expected-vs-actual detail.
+`net` includes WebSocket frames, `dataReceived` counts, response timing and
+initiators; `console` keeps structured arguments and reports a `dropped` count when
+the configurable buffer (`DSH_EDGE_MAX_CONSOLE` / `DSH_EDGE_MAX_NETWORK`) overflows.
+`shot --full` stitches pages taller than 16384px from scroll segments; `fixed` and
+`sticky` elements can therefore repeat across segments.
 
 ## Debugging a web app
 
@@ -168,9 +190,13 @@ reproduction to keep signal high.
 ## Safety
 
 - The daily and automation profiles contain the user's login state, cookies,
-  extensions and sessions. Treat everything in them as private.
+  and sessions. Treat everything in them as private.
 - Confirm before irreversible actions: payments, posting, sending messages, deleting
   data, changing account settings.
+- `beforeunload` dialogs in the daily/live profile are **not** auto-accepted (the
+  automation profile still is), so a navigation cannot silently discard unsaved
+  form input. If a live command reports a `DATA LOSS` hint, ask the user before
+  running `dshedge live dialog --accept`.
 - Do not read cookies, stored passwords, or localStorage unless the task requires it.
 - `cookies --clear` against the live profile is refused unless `--force` is passed;
   clearing cookies logs the user out of every site. Use it only on explicit request.
@@ -185,7 +211,8 @@ reproduction to keep signal high.
 | `bridge did not start` | Read `~/.dsh/browser/logs/bridge.log`; check port 9333 |
 | Edge is running but no CDP | `dshedge stop --all`, then `dshedge start` |
 | `a JavaScript dialog is open` | `dshedge dialog --accept` or `--dismiss` |
-| Click hits an overlay | `dshedge click --force "<sel>"` or close the overlay |
+| Click hits an overlay | Close the overlay; or `click --force "<sel>"` (JS `el.click()`), or `click --allow-covered "<sel>"` (coordinate click ignoring occlusion). Only when the overlay is decorative. |
+| `STALE_REF` from a uid | Take a new `dshedge snapshot`; the document changed |
 | Screenshot is blank | `dshedge activate <tab>` first; wait for `wait --fn "document.readyState==='complete'"` |
 | 401 from bridge | `dshedge stop` then retry; state token rotated |
 | `daily Edge: not connected` | `dshedge live ensure` (may restart Edge) |

@@ -312,6 +312,7 @@ def _read_entry(zf: zipfile.ZipFile, info: zipfile.ZipInfo, replacement: Path | 
     source = str(replacement) if replacement is not None else info.filename
     try:
         if replacement is not None:
+            # 换进 APK 的条目要整份写回（豁免流式/截断），大小受 ZIP 重打包约束
             return replacement.read_bytes()
         return zf.read(info)
     except (zipfile.BadZipFile, zlib.error) as exc:

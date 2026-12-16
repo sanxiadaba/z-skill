@@ -189,9 +189,14 @@ def sniff(path: Path) -> FileInfo:
             return FileInfo(path, size, "srec", "Motorola S-record 固件镜像")
         if probe[:4] == b"\xef\xbb\xbf{" or text[:1] == b"{":
             try:
-                json.loads(path.read_text(encoding="utf-8-sig"))
+                # 认格式只读头 4096；JSON 探测不能把 5 GB 文本整读进内存。
+                # 超过 1 MiB 就不当 JSON（回落 text），探测是尽力而为，不报错。
+                from .fread import read_limited
+                from .errors import ReError as _ReError
+                candidate = read_limited(path, limit=1 << 20).decode("utf-8-sig")
+                json.loads(candidate)
                 return FileInfo(path, size, "json", "JSON 文本")
-            except ValueError:
+            except (ValueError, UnicodeDecodeError, _ReError):
                 pass
         first = text.split(b"\n", 1)[0][:80].decode("utf-8", "replace").rstrip()
         return FileInfo(path, size, "text", f"文本（首行：{first}）")
@@ -269,20 +274,62 @@ PACKER_SECTIONS = {
 }
 
 
-def packer_name(info: FileInfo) -> str:
-    """认出具体的壳；认不出返回空串。"""
+# 入口字节模式：壳的入口桩常见开头（pushad / push ebp 等）。只作加权信号，
+# 不单独定性——正常程序也可能以这些字节开头。
+PACKER_ENTRY_BYTES = {
+    "UPX": [b"\x60\xbe", b"\x60\xe8", b"\x60\x68", b"\x60\xac"],
+    "ASPack": [b"\x60\xe8", b"\x60\x66\x81", b"\x60\x8b"],
+    "Themida": [b"\x55\x8b\xec\x83\xec", b"\x64\xa1\x00\x00\x00\x00"],
+}
+
+# 壳通常有一个高熵节（>7.2）且入口落在没有原始数据的节里；这两条已在
+# packed_reasons 里计入。这里把它们作为壳名的加权信号。
+
+
+def packer_signals(info: FileInfo) -> dict[str, list[str]]:
+    """按壳名收集信号（节名 / 入口字节 / 熵）。签名只加权重，不单独定性。"""
+    result: dict[str, list[str]] = {}
     if info.kind not in ("pe", "dll"):
+        return result
+    sections = info.extra.get("sections") or []
+    names = [section["name"] for section in sections]
+
+    def add(shell: str, signal: str) -> None:
+        result.setdefault(shell, [])
+        if signal not in result[shell]:
+            result[shell].append(signal)
+
+    for name in names:
+        if name in PACKER_SECTIONS:
+            add(PACKER_SECTIONS[name], f"节名:{name}")
+        elif name.upper().startswith("UPX"):
+            add("UPX", f"节名:{name}")
+
+    entry_bytes = info.extra.get("entry_bytes") or b""
+    for shell, patterns in PACKER_ENTRY_BYTES.items():
+        if any(entry_bytes.startswith(p) for p in patterns):
+            add(shell, "入口字节")
+
+    hot = [s for s in sections if s.get("raw") and s.get("entropy", 0) > 7.2]
+    empty = [s["name"] for s in sections if s.get("vsize") and not s.get("raw")]
+    entry_section = info.extra.get("entry_section", "")
+    for shell in list(result):
+        if hot:
+            add(shell, "高熵节")
+        if entry_section and entry_section in empty:
+            add(shell, "入口在无原始数据节")
+    return result
+
+
+def packer_name(info: FileInfo) -> str:
+    """认出具体的壳；签名要凑够 ≥2 条独立信号才定性，避免误判。"""
+    signals = packer_signals(info)
+    qualified = {shell: sigs for shell, sigs in signals.items() if len(sigs) >= 2}
+    if not qualified:
         return ""
-    names = [section["name"] for section in (info.extra.get("sections") or [])]
-    hits = {PACKER_SECTIONS[name] for name in names if name in PACKER_SECTIONS}
-    if len(hits) == 1:
-        return hits.pop()
-    if hits:
-        return "/".join(sorted(hits))
-    upper = [name.upper() for name in names]
-    if any(name.startswith("UPX") for name in upper):
-        return "UPX"
-    return ""
+    if len(qualified) == 1:
+        return next(iter(qualified))
+    return "/".join(sorted(qualified))
 
 
 def _pe(path: Path, size: int, head: bytes) -> FileInfo:
@@ -312,6 +359,15 @@ def _pe(path: Path, size: int, head: bytes) -> FileInfo:
             "entry_rva": pe.OPTIONAL_HEADER.AddressOfEntryPoint,
             "image_base": pe.OPTIONAL_HEADER.ImageBase,
         }
+        # 入口前 16 字节：壳签名表要用（读不到就空着，不影响其它识别）
+        try:
+            entry_rva = pe.OPTIONAL_HEADER.AddressOfEntryPoint
+            offset = pe.get_offset_from_rva(entry_rva)
+            with open(path, "rb") as fh:
+                fh.seek(offset)
+                extra["entry_bytes"] = fh.read(16)
+        except (OSError, ValueError, OverflowError):
+            extra["entry_bytes"] = b""
         entry = pe.OPTIONAL_HEADER.AddressOfEntryPoint + pe.OPTIONAL_HEADER.ImageBase
     finally:
         pe.close()

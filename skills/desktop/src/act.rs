@@ -1,7 +1,7 @@
 //! 动作层：解析 ref → 优先语义动作 → 失败再后台注入（永不默认抢前台）。
 
 use crate::error::{DeskError, Result};
-use crate::input;
+use crate::input::{self, ForegroundState};
 use crate::store;
 use crate::uia::{Node, Uia, WalkOptions};
 use crate::win;
@@ -37,6 +37,26 @@ fn split_ref(ref_id: &str) -> Result<(String, String)> {
     Ok((sid.to_string(), item.to_string()))
 }
 
+/// 把快照里的元素矩形按窗口位移平移到当前坐标系。
+///
+/// 窗口整体移动会让所有元素坐标一起变，但元素在窗口内的相对位置没变；不做这一步
+/// 会把"窗口移动"误判成"元素换位"，快路径拒绝后退回到本来就二义的 locate。
+/// 窗口内元素换位不会被这个平移抵消（窗口矩形没变），所以 A1 的核心判定保留。
+/// 任一方窗口矩形为空（旧快照 / 取不到）时退化为原矩形，不改变既有行为。
+pub(crate) fn shift_rect_for_window(
+    node_rect: &win::Rect,
+    snap_window: &win::Rect,
+    current_window: &win::Rect,
+) -> win::Rect {
+    let mut out = node_rect.clone();
+    if snap_window.is_empty() || current_window.is_empty() {
+        return out;
+    }
+    out.x += current_window.x - snap_window.x;
+    out.y += current_window.y - snap_window.y;
+    out
+}
+
 pub fn resolve(uia: &Uia, ref_id: &str) -> Result<Resolved> {
     let (sid, _item) = split_ref(ref_id)?;
     let snap = store::load(&sid)?;
@@ -50,6 +70,11 @@ pub fn resolve(uia: &Uia, ref_id: &str) -> Result<Resolved> {
     ensure_reachable(hwnd)?;
 
     let mut node = node;
+    // 先把快照矩形按窗口位移对齐，再交给快路径做矩形校验。
+    // 这样"窗口整体移动"不会触发误判，而"窗口内元素换位"仍会被 rect_matches 拒绝。
+    if let Some(current) = unsafe { win::describe(hwnd, true) } {
+        node.rect = shift_rect_for_window(&node.rect, &snap.window_rect, &current.rect);
+    }
     // 先按快照路径取：命中的元素身份必须对得上，否则说明界面动过了。
     if let Some(el) = uia.element_at_path_cached(hwnd, &node, snap.raw_view) {
         // 用实时矩形覆盖快照里的旧矩形：窗口被移动/缩放后坐标才是准的。
@@ -147,27 +172,39 @@ pub fn ensure_reachable(hwnd: HWND) -> Result<()> {
     }
 }
 
-/// 执行一个动作并保持前台不变；返回值里带上"是否发生过抢占"。
-fn guarded<F, T>(f: F) -> (Result<T>, bool)
+/// 执行一个动作并保持前台不变；返回值里带上前台三态。
+fn guarded<F, T>(f: F) -> (Result<T>, ForegroundState)
 where
     F: FnOnce() -> Result<T>,
 {
     input::with_foreground_guard(f)
 }
 
-/// 调用 Invoke 并用选中状态回读确认。
-/// 列表项/页签这类元素有的程序把 Invoke 实现成空操作（PowerWriter 的芯片列表就是），
-/// 回读发现没选中就退回后台点击，避免"返回 ok 但界面没动"。
-/// 轮询直到状态变化（或超时），返回最后一次读到的值。
 /// 动作的验证方式：不同控件能回读的状态不一样，但"动作→回读→回退"这条策略只有一条。
-#[derive(Clone, Copy, PartialEq)]
-enum Verify {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verify {
     /// 没有可回读的状态（普通按钮、菜单项）：发完即返回，不补点。
     None,
-    /// 期望变成"已选中"（选中类元素）。
+    /// 期望变成"已选中"（选中类元素）。保留回退。
     Becomes,
-    /// 期望状态翻转（勾选类元素）。
+    /// 期望状态翻转（勾选类元素）。默认不回退，避免慢响应被误判成没生效而点两下。
     Flips,
+}
+
+/// 回读预算与回退策略。`--verify-ms` / `--fallback` 由 CLI 填充。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VerifyConfig {
+    pub budget_ms: u64,
+    pub fallback: bool,
+}
+
+impl Default for VerifyConfig {
+    fn default() -> Self {
+        Self {
+            budget_ms: 400,
+            fallback: false,
+        }
+    }
 }
 
 /// 轮询直到状态变化（或超时），返回最后一次读到的值。
@@ -185,62 +222,111 @@ fn poll_state(
     last
 }
 
-/// 执行一个语义动作，按 `verify` 回读确认；程序收了没反应就退回后台点击。
+/// 验证状态机：语义动作 → 回读 → 决定是否回退。
 ///
-/// 所有"需要验证的动作"都走这一条：invoke/select/toggle 不再各写一份。
-fn act_verified<F>(
-    _uia: &Uia,
-    r: &Resolved,
+/// "回退怎么投"交给 `fallback` 闭包，便于 selftest 用假的下发函数验证不会双动作。
+/// 所有需要验证的动作（invoke/select/toggle）都走这一条。
+pub(crate) fn verify_actions<F, G>(
     label: &str,
     verify: Verify,
+    cfg: VerifyConfig,
     mut read: impl FnMut() -> Option<bool>,
     act: F,
-) -> Result<(String, bool)>
+    fallback: G,
+) -> Result<(String, ForegroundState)>
 where
     F: FnOnce() -> Result<()>,
+    G: FnOnce() -> Result<()>,
 {
     let unchanged = |before: Option<bool>, after: Option<bool>| match verify {
         Verify::None => true,
         Verify::Becomes => after == Some(true) || before == Some(true),
         Verify::Flips => after != before,
     };
+    let budget = cfg.budget_ms as u128;
 
     // 没有可回读状态：信任语义动作，绝不补第二次点击（会变成点两下）。
-    if matches!(verify, Verify::None) {
-        let (res, stolen) = guarded(act);
+    if verify == Verify::None {
+        let (res, fg) = guarded(act);
         res?;
-        return Ok((format!("semantic:{label}"), stolen));
+        return Ok((format!("semantic:{label}"), fg));
     }
+
+    // before=None 也纳入验证：之前这里直接跳过回读，慢响应/读不到状态都当成成功。
     let before = read();
-    if before.is_none() {
-        let (res, stolen) = guarded(act);
-        res?;
-        return Ok((format!("semantic:{label}"), stolen));
-    }
-
-    let (res, mut stolen) = guarded(act);
+    let (res, mut fg) = guarded(act);
     res?;
-    let after = poll_state(&mut read, before, 150);
+    // 读不到 before/after 状态时，语义动作已投递但无法判定是否生效。此时绝不回退补点：
+    // menuitem/listitem 没有 SelectionItemPattern，is_selected 恒为 None（常态而非异常），
+    // 若让 Becomes 落入 fallback 会对同一目标静默点第二下（菜单关闭后可能打到别的控件）。
+    if before.is_none() {
+        return Ok((format!("semantic:{label}-unverified"), fg));
+    }
+    let after = poll_state(&mut read, before, budget);
+    if after.is_none() {
+        return Ok((format!("semantic:{label}-unverified"), fg));
+    }
     if unchanged(before, after) {
-        return Ok((format!("semantic:{label}"), stolen));
+        return Ok((format!("semantic:{label}"), fg));
     }
 
-    // 程序收下了但没生效：按元素矩形投一次后台点击，再回读。
-    let (x, y) = ensure_center(_uia, r)?;
-    let hwnd = win::parse_window_id(&r.window_id)?;
-    ensure_inside(hwnd, x, y)?;
-    let (res2, stolen2) = guarded(|| input::click_screen(hwnd, x, y, input::Button::Left));
+    // 回读未按预期变化。Flips 默认不回退：再点一次会把已翻转的状态翻回去（双动作）。
+    if verify == Verify::Flips && !cfg.fallback {
+        return Ok((format!("semantic:{label}-unverified"), fg));
+    }
+
+    // Becomes 保留回退；Flips 只有显式 --fallback 才走到这里。
+    let (res2, fg2) = guarded(fallback);
     res2?;
-    stolen |= stolen2;
-    let after2 = poll_state(&mut read, after, 150);
+    fg = fg.combine(fg2);
+    let after2 = poll_state(&mut read, after, budget);
     if unchanged(before, after2) {
-        Ok((format!("bg:{label}-fallback"), stolen))
+        Ok((format!("bg:{label}-fallback"), fg))
     } else {
-        Ok((format!("bg:{label}-unverified"), stolen))
+        Ok((format!("bg:{label}-unverified"), fg))
     }
 }
 
-fn invoke_verified(uia: &Uia, r: &Resolved) -> Result<(String, bool)> {
+fn foreground_json(fg: ForegroundState) -> Value {
+    fg.to_json()
+}
+
+/// 回读未变化时给调用方的提示：不要盲目重试，先重新读状态。
+fn annotate_unverified(out: &mut Value, mode: &str) {
+    if mode.ends_with("-unverified") {
+        out["note"] = json!(
+            "语义动作后回读状态未按预期变化；为避免重复触发已停止，没有第二次动作。请先重新 snap 读状态确认；确认目标确实没反应时可加 --fallback 再试"
+        );
+    }
+}
+
+/// 把真实回退（按元素矩形投一次后台点击）接到验证状态机上。
+fn act_verified<F>(
+    uia: &Uia,
+    r: &Resolved,
+    label: &str,
+    verify: Verify,
+    cfg: VerifyConfig,
+    read: impl FnMut() -> Option<bool>,
+    act: F,
+) -> Result<(String, ForegroundState)>
+where
+    F: FnOnce() -> Result<()>,
+{
+    let fallback = || {
+        let (x, y) = ensure_center(uia, r)?;
+        let hwnd = win::parse_window_id(&r.window_id)?;
+        ensure_inside(hwnd, x, y)?;
+        input::click_screen(hwnd, x, y, input::Button::Left)
+    };
+    verify_actions(label, verify, cfg, read, act, fallback)
+}
+
+fn invoke_verified(
+    uia: &Uia,
+    r: &Resolved,
+    cfg: VerifyConfig,
+) -> Result<(String, ForegroundState)> {
     let selectable = matches!(
         r.node.role.as_str(),
         "listitem" | "tabitem" | "radio" | "dataitem" | "treeitem" | "menuitem"
@@ -255,28 +341,39 @@ fn invoke_verified(uia: &Uia, r: &Resolved) -> Result<(String, bool)> {
         r,
         "invoke",
         verify,
+        cfg,
         || uia.is_selected(&r.element),
         || uia.invoke(&r.element),
     )
 }
 
-fn select_verified(uia: &Uia, r: &Resolved) -> Result<(String, bool)> {
+fn select_verified(
+    uia: &Uia,
+    r: &Resolved,
+    cfg: VerifyConfig,
+) -> Result<(String, ForegroundState)> {
     act_verified(
         uia,
         r,
         "select",
         Verify::Becomes,
+        cfg,
         || uia.is_selected(&r.element),
         || uia.select(&r.element),
     )
 }
 
-fn toggle_verified(uia: &Uia, r: &Resolved) -> Result<(String, bool)> {
+fn toggle_verified(
+    uia: &Uia,
+    r: &Resolved,
+    cfg: VerifyConfig,
+) -> Result<(String, ForegroundState)> {
     act_verified(
         uia,
         r,
         "toggle",
         Verify::Flips,
+        cfg,
         || uia.is_toggled(&r.element),
         || uia.toggle(&r.element),
     )
@@ -307,7 +404,7 @@ fn center(node: &Node) -> (i32, i32) {
 }
 
 /// 点击：语义 → 后台注入 → （只有显式要求才）物理。
-pub fn click(uia: &Uia, ref_id: &str, mode: Option<Mode>) -> Result<Value> {
+pub fn click(uia: &Uia, ref_id: &str, mode: Option<Mode>, cfg: VerifyConfig) -> Result<Value> {
     let r = resolve(uia, ref_id)?;
     let has = |a: &str| r.node.actions.iter().any(|x| x == a);
     let tried: Vec<&str> = r.node.actions.iter().map(|s| s.as_str()).collect();
@@ -315,29 +412,27 @@ pub fn click(uia: &Uia, ref_id: &str, mode: Option<Mode>) -> Result<Value> {
     let force_bg = matches!(mode, Some(Mode::Background));
     if !force_bg {
         if has("click") {
-            let (mode_name, stolen) = invoke_verified(uia, &r)?;
+            let (mode_name, fg) = invoke_verified(uia, &r, cfg)?;
             let mut out = json!({
                 "ref": ref_id, "mode": mode_name, "actions": tried,
                 "element": {"role": r.node.role, "name": r.node.name},
+                "foreground": foreground_json(fg),
             });
-            if stolen {
-                out["focus_restored"] = json!(true);
-            }
+            annotate_unverified(&mut out, &mode_name);
             return Ok(out);
         }
         if has("select") || has("toggle") {
-            let (mode_name, stolen) = if has("select") {
-                select_verified(uia, &r)?
+            let (mode_name, fg) = if has("select") {
+                select_verified(uia, &r, cfg)?
             } else {
-                toggle_verified(uia, &r)?
+                toggle_verified(uia, &r, cfg)?
             };
             let mut out = json!({
                 "ref": ref_id, "mode": mode_name, "actions": tried,
                 "element": {"role": r.node.role, "name": r.node.name},
+                "foreground": foreground_json(fg),
             });
-            if stolen {
-                out["focus_restored"] = json!(true);
-            }
+            annotate_unverified(&mut out, &mode_name);
             return Ok(out);
         }
     }
@@ -346,24 +441,21 @@ pub fn click(uia: &Uia, ref_id: &str, mode: Option<Mode>) -> Result<Value> {
     let (x, y) = ensure_center(uia, &r)?;
     let hwnd = win::parse_window_id(&r.window_id)?;
     ensure_inside(hwnd, x, y)?;
-    let (res, stolen) =
+    let (res, fg) =
         input::with_foreground_guard(|| input::click_screen(hwnd, x, y, input::Button::Left));
     res?;
-    let mut out = json!({
+    Ok(json!({
         "ref": ref_id, "mode": if force_bg {"bg"} else {"bg:fallback"},
         "actions": tried,
         "at": {"x": x, "y": y},
         "element": {"role": r.node.role, "name": r.node.name},
+        "foreground": foreground_json(fg),
         "note": if force_bg {
             "按 --mode bg 直接投递后台鼠标消息"
         } else {
             "该元素没有可用的 UIA 动作，已改为投递后台鼠标消息"
         },
-    });
-    if stolen {
-        out["focus_restored"] = json!(true);
-    }
-    Ok(out)
+    }))
 }
 
 /// 右键 / 双击：只走后台注入（语义层没有这两个动作）。
@@ -372,8 +464,12 @@ pub fn right_click(uia: &Uia, ref_id: &str) -> Result<Value> {
     let (x, y) = ensure_center(uia, &r)?;
     let hwnd = win::parse_window_id(&r.window_id)?;
     ensure_inside(hwnd, x, y)?;
-    input::click_screen(hwnd, x, y, input::Button::Right)?;
-    Ok(json!({"ref": ref_id, "mode": "bg:right", "at": {"x": x, "y": y}}))
+    let (res, fg) = guarded(|| input::click_screen(hwnd, x, y, input::Button::Right));
+    res?;
+    Ok(
+        json!({"ref": ref_id, "mode": "bg:right", "at": {"x": x, "y": y},
+        "foreground": foreground_json(fg)}),
+    )
 }
 
 pub fn double_click(uia: &Uia, ref_id: &str) -> Result<Value> {
@@ -381,8 +477,12 @@ pub fn double_click(uia: &Uia, ref_id: &str) -> Result<Value> {
     let (x, y) = ensure_center(uia, &r)?;
     let hwnd = win::parse_window_id(&r.window_id)?;
     ensure_inside(hwnd, x, y)?;
-    input::double_click_screen(hwnd, x, y)?;
-    Ok(json!({"ref": ref_id, "mode": "bg:double", "at": {"x": x, "y": y}}))
+    let (res, fg) = guarded(|| input::double_click_screen(hwnd, x, y));
+    res?;
+    Ok(
+        json!({"ref": ref_id, "mode": "bg:double", "at": {"x": x, "y": y},
+        "foreground": foreground_json(fg)}),
+    )
 }
 
 /// 单个元素的完整信息（调试和精确定位用）。
@@ -392,7 +492,7 @@ pub fn info(uia: &Uia, ref_id: &str) -> Result<Value> {
         .ok()
         .map(|h| format!("{:x}", h.0 as usize))
         .unwrap_or_default();
-    Ok(json!({
+    let mut out = json!({
         "ref": ref_id,
         "role": r.node.role,
         "name": r.node.name,
@@ -409,88 +509,119 @@ pub fn info(uia: &Uia, ref_id: &str) -> Result<Value> {
             .unwrap_or_else(|| "unknown".to_string()),
         "tool_integrity": win::integrity_label(std::process::id()),
         "window_id": r.window_id,
-    }))
-}
-
-pub fn scroll_into_view(uia: &Uia, ref_id: &str) -> Result<Value> {
-    let r = resolve(uia, ref_id)?;
-    let (res, _stolen) = guarded(|| uia.scroll_into_view(&r.element));
-    res?;
-    Ok(json!({"ref": ref_id, "mode": "semantic:scrollinto",
-        "element": {"role": r.node.role, "name": r.node.name}}))
-}
-
-pub fn select(uia: &Uia, ref_id: &str) -> Result<Value> {
-    let r = resolve(uia, ref_id)?;
-    let (mode_name, stolen) = select_verified(uia, &r)?;
-    let mut out = json!({"ref": ref_id, "mode": mode_name,
-        "element": {"role": r.node.role, "name": r.node.name}});
-    if stolen {
-        out["focus_restored"] = json!(true);
+    });
+    // 扩展模式的状态只在 info 里回读，不进快照（避免每行都多几次跨进程调用）。
+    if let Some((value, min, max, read_only)) = uia.range_info(&r.element) {
+        out["range"] = json!({"value": value, "min": min, "max": max, "read_only": read_only});
+    }
+    if let Some((multi, required, count)) = uia.selection_info(&r.element) {
+        out["selection"] = json!({"can_select_multiple": multi, "is_selection_required": required, "selected_count": count});
+    }
+    if let Some((rows, cols)) = uia.grid_info(&r.element) {
+        out["grid"] = json!({"rows": rows, "columns": cols});
+    }
+    if let Some((row, col)) = uia.grid_item_info(&r.element) {
+        out["grid_item"] = json!({"row": row, "column": col});
     }
     Ok(out)
 }
 
-pub fn toggle(uia: &Uia, ref_id: &str) -> Result<Value> {
+pub fn scroll_into_view(uia: &Uia, ref_id: &str) -> Result<Value> {
     let r = resolve(uia, ref_id)?;
-    let (mode_name, stolen) = toggle_verified(uia, &r)?;
+    let (res, fg) = guarded(|| uia.scroll_into_view(&r.element));
+    res?;
+    Ok(json!({"ref": ref_id, "mode": "semantic:scrollinto",
+        "element": {"role": r.node.role, "name": r.node.name},
+        "foreground": foreground_json(fg)}))
+}
+
+pub fn select(uia: &Uia, ref_id: &str, cfg: VerifyConfig) -> Result<Value> {
+    let r = resolve(uia, ref_id)?;
+    let (mode_name, fg) = select_verified(uia, &r, cfg)?;
     let mut out = json!({"ref": ref_id, "mode": mode_name,
-        "element": {"role": r.node.role, "name": r.node.name}});
-    if stolen {
-        out["focus_restored"] = json!(true);
-    }
+        "element": {"role": r.node.role, "name": r.node.name},
+        "foreground": foreground_json(fg)});
+    annotate_unverified(&mut out, &mode_name);
+    Ok(out)
+}
+
+pub fn toggle(uia: &Uia, ref_id: &str, cfg: VerifyConfig) -> Result<Value> {
+    let r = resolve(uia, ref_id)?;
+    let (mode_name, fg) = toggle_verified(uia, &r, cfg)?;
+    let mut out = json!({"ref": ref_id, "mode": mode_name,
+        "element": {"role": r.node.role, "name": r.node.name},
+        "foreground": foreground_json(fg)});
+    annotate_unverified(&mut out, &mode_name);
     Ok(out)
 }
 
 pub fn set_value(uia: &Uia, ref_id: &str, value: &str) -> Result<Value> {
     let r = resolve(uia, ref_id)?;
-    let (res, stolen) = guarded(|| uia.set_value(&r.element, value));
+    let is_range = r.node.actions.iter().any(|a| a == "range");
+    let (res, fg) = if is_range {
+        // RangeValue（滑杆/数字框）：按数值设置，回读用同一套格式化。
+        let number = value.trim().parse::<f64>().map_err(|_| {
+            DeskError::new("BAD_ARGS", format!("range 元素需要数值，收到：{value}"))
+        })?;
+        guarded(|| uia.set_range(&r.element, number))
+    } else {
+        guarded(|| uia.set_value(&r.element, value))
+    };
     res?;
     let after = uia.value_of(&r.element);
-    // 回读确认：程序可能忽略、截断或格式化写入的值。
-    let matches = after.as_deref() == Some(value);
-    let mut out = json!({"ref": ref_id, "mode": "semantic:set", "value": after,
-        "value_matches": matches,
-        "element": {"role": r.node.role, "name": r.node.name}});
-    if stolen {
-        out["focus_restored"] = json!(true);
-    }
-    Ok(out)
+    // 回读确认：range 走格式化后的数值，字符串值直接比原文。
+    let expected = if is_range {
+        value
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .map(crate::uia::format_range_value)
+    } else {
+        Some(value.to_string())
+    };
+    let matches = expected.is_some() && after == expected;
+    Ok(json!({"ref": ref_id,
+        "mode": if is_range {"semantic:set-range"} else {"semantic:set"},
+        "value": after, "value_matches": matches,
+        "element": {"role": r.node.role, "name": r.node.name},
+        "foreground": foreground_json(fg)}))
+}
+
+/// 把虚拟化列表项实体化（扩展动作）。
+pub fn realize(uia: &Uia, ref_id: &str) -> Result<Value> {
+    let r = resolve(uia, ref_id)?;
+    let (res, fg) = guarded(|| uia.realize(&r.element));
+    res?;
+    Ok(json!({"ref": ref_id, "mode": "semantic:realize",
+        "element": {"role": r.node.role, "name": r.node.name},
+        "foreground": foreground_json(fg)}))
 }
 
 pub fn expand(uia: &Uia, ref_id: &str, open: bool) -> Result<Value> {
     let r = resolve(uia, ref_id)?;
-    let (res, stolen) = guarded(|| uia.expand(&r.element, open));
+    let (res, fg) = guarded(|| uia.expand(&r.element, open));
     res?;
-    let mut out = json!({"ref": ref_id, "mode": if open {"expand"} else {"collapse"},
-        "element": {"role": r.node.role, "name": r.node.name}});
-    if stolen {
-        out["focus_restored"] = json!(true);
-    }
-    Ok(out)
+    Ok(
+        json!({"ref": ref_id, "mode": if open {"expand"} else {"collapse"},
+        "element": {"role": r.node.role, "name": r.node.name},
+        "foreground": foreground_json(fg)}),
+    )
 }
 
 /// 后台键盘 / 文本：直接发给窗口，不抢前台。
 pub fn key(hwnd: HWND, combo: &str) -> Result<Value> {
     ensure_reachable(hwnd)?;
-    let (res, stolen) = input::with_foreground_guard(|| input::key_combo(hwnd, combo));
+    let (res, fg) = input::with_foreground_guard(|| input::key_combo(hwnd, combo));
     res?;
-    let mut out = json!({"mode": "bg:key", "combo": combo});
-    if stolen {
-        out["focus_restored"] = json!(true);
-    }
-    Ok(out)
+    Ok(json!({"mode": "bg:key", "combo": combo, "foreground": foreground_json(fg)}))
 }
 
 pub fn type_text(hwnd: HWND, text: &str) -> Result<Value> {
     ensure_reachable(hwnd)?;
-    let (res, stolen) = input::with_foreground_guard(|| input::type_text(hwnd, text));
+    let (res, fg) = input::with_foreground_guard(|| input::type_text(hwnd, text));
     res?;
-    let mut out = json!({"mode": "bg:type", "chars": text.chars().count()});
-    if stolen {
-        out["focus_restored"] = json!(true);
-    }
-    Ok(out)
+    Ok(json!({"mode": "bg:type", "chars": input::utf16_len(text),
+        "foreground": foreground_json(fg)}))
 }
 
 /// 对某个元素滚轮：坐标取元素中心，投给该点下最深的子窗口。
@@ -498,31 +629,31 @@ pub fn scroll_ref(uia: &Uia, ref_id: &str, delta: i32) -> Result<Value> {
     let r = resolve(uia, ref_id)?;
     let hwnd = win::parse_window_id(&r.window_id)?;
     let (x, y) = ensure_center(uia, &r)?;
-    let (res, stolen) = guarded(|| input::wheel_screen(hwnd, x, y, delta));
+    let (res, fg) = guarded(|| input::wheel_screen(hwnd, x, y, delta));
     res?;
-    let mut out = json!({
+    Ok(json!({
         "ref": ref_id, "mode": "bg:scroll", "delta": delta,
         "at": {"x": x, "y": y},
         "element": {"role": r.node.role, "name": r.node.name},
-    });
-    if stolen {
-        out["focus_restored"] = json!(true);
-    }
-    Ok(out)
+        "foreground": foreground_json(fg),
+    }))
 }
 
 pub fn wheel(hwnd: HWND, x: i32, y: i32, delta: i32) -> Result<Value> {
     ensure_reachable(hwnd)?;
-    let (res, _stolen) = input::with_foreground_guard(|| input::wheel_screen(hwnd, x, y, delta));
+    let (res, fg) = guarded(|| input::wheel_screen(hwnd, x, y, delta));
     res?;
-    Ok(json!({"mode": "bg:wheel", "delta": delta}))
+    Ok(json!({"mode": "bg:wheel", "delta": delta, "foreground": foreground_json(fg)}))
 }
 
 pub fn drag(hwnd: HWND, from: (i32, i32), to: (i32, i32)) -> Result<Value> {
     ensure_reachable(hwnd)?;
-    let (res, _stolen) = guarded(|| input::drag_screen(hwnd, from, to, 24));
+    let (res, fg) = guarded(|| input::drag_screen(hwnd, from, to, 24));
     res?;
-    Ok(json!({"mode": "bg:drag", "from": {"x": from.0, "y": from.1}, "to": {"x": to.0, "y": to.1}}))
+    Ok(
+        json!({"mode": "bg:drag", "from": {"x": from.0, "y": from.1}, "to": {"x": to.0, "y": to.1},
+        "foreground": foreground_json(fg)}),
+    )
 }
 
 /// 快照 + 落盘，返回给 CLI 的 JSON。
@@ -540,6 +671,7 @@ pub fn snap(uia: &Uia, hwnd: HWND, opts: &WalkOptions, persist: bool) -> Result<
         raw_view: opts.raw_view,
         limit: opts.limit,
         depth: opts.max_depth,
+        window_rect: info.rect.clone(),
     };
     if persist {
         store::save(&file)?;

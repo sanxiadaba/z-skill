@@ -581,8 +581,22 @@ def _kill_tree(proc) -> None:
 
 
 def run(cmd, timeout=120, cwd=None, env=None) -> subprocess.CompletedProcess:
-    """统一的子进程调用：不让任何外部工具把 DSH 挂死（含超时后的进程树清理）。"""
+    """统一的子进程调用：.bat/.cmd 先包装，不让外部工具把 DSH 挂死（含超时杀树）。"""
     cmd, wrapper = _batch_wrapper(list(cmd))
+    return _spawn(cmd, timeout, cwd, env, wrapper)
+
+
+def run_plain(args, timeout=120, cwd=None, env=None) -> subprocess.CompletedProcess:
+    """普通 argv 调用：不套 .bat 包装，但同样超时 + taskkill 杀进程树 + 清理。
+
+    expand / msiexec / 7z 这类工具收的是普通 argv；套 .cmd 包装反而会被
+    cmd.exe 重新解析，把带空格或 & 的参数拆开。超时清理逻辑与 run() 共用。
+    """
+    return _spawn([str(arg) for arg in args], timeout, cwd, env, None)
+
+
+def _spawn(cmd, timeout, cwd, env, wrapper) -> subprocess.CompletedProcess:
+    """run / run_plain 共用的进程执行体。"""
     try:
         proc = subprocess.Popen(
             cmd,

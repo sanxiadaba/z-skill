@@ -7,8 +7,8 @@
 3. 重新读回文件，逐条比对写入的字节，返回 verify。
 
 计划是纯数据，所以能存盘、能 review、能重放，也能 ``dry_run=True`` 只看会改哪儿。
-detour 只处理 x86/x64 的 ``E9 rel32`` 跳板：ARM64 的 B/BL 是 4 字节定长指令，
-跳板布局与寻址范围完全不同，不在本模块范围内。
+detour 支持两种：x86/x64 的 PE 用 ``E9 rel32`` 跳板；ARM64 ELF 用 4 字节 B/BL
+跳板（±128MB）并重定位 ADRP+ADD 字面量池。字节字段也可写成 ``asm``（可选 keystone）。
 
 计划 schema（JSON）：:
 
@@ -119,6 +119,80 @@ def _hex_bytes(value, what: str) -> bytes:
             f"{what} 里有非十六进制字符：{value.strip()[:60]!r}",
             hint="只接受 0-9 a-f；分隔符只能用空格/逗号；别把注释写进 bytes",
         ) from None
+
+
+def _asm_bytes(value, arch: int, mode: int, what: str) -> bytes:
+    """把汇编文本汇编成字节（可选依赖 keystone-engine）。
+
+    缺依赖时报 code=3 并给出确切安装命令，绝不静默降级成"忽略 asm"。
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise ReError(
+            f"{what} 要是非空汇编文本",
+            hint='写成 "asm": "mov eax, 1; ret"',
+        )
+    try:
+        import keystone as ks
+    except ImportError:
+        raise ReError(
+            f"{what} 用了 asm 字段，但缺 keystone-engine",
+            hint="这是可选依赖：在本技能目录执行 .venv\\Scripts\\pip install keystone-engine 安装后重试；"
+                 "也可以把汇编结果手抄进 bytes 字段",
+            code=3,
+        ) from None
+    try:
+        engine = ks.Ks(arch, mode)
+        encoding, _ = engine.asm(value)
+    except Exception as exc:
+        raise ReError(
+            f"{what} 汇编失败：{exc}",
+            hint="检查语法与架构（x86/x64/ARM64）；也可以把结果手抄进 bytes 字段",
+        ) from None
+    if not encoding:
+        raise ReError(f"{what} 汇编结果为空", hint="给一条真实指令，例如 \"mov eax, 1; ret\"")
+    return bytes(encoding)
+
+
+def _asm_mode_from_bits(bits: int) -> tuple[int, int]:
+    """PE 的位数 → keystone (arch, mode)。"""
+    import keystone as ks
+
+    return (ks.KS_ARCH_X86, ks.KS_MODE_64 if bits == 64 else ks.KS_MODE_32)
+
+
+def _asm_mode_from_elf(raw: bytes) -> tuple[int, int]:
+    """从 ELF e_machine 推 keystone (arch, mode)；不支持的架构报错。"""
+    import keystone as ks
+
+    if len(raw) < 20 or raw[:4] != b"\x7fELF":
+        raise ReError("不是 ELF，无法从 asm 推架构", hint="确认文件是 ELF；或直接用 bytes 字段")
+    little = raw[5] == 1
+    machine = int.from_bytes(raw[18:20], "little" if little else "big")
+    endian = ks.KS_MODE_LITTLE_ENDIAN if little else ks.KS_MODE_BIG_ENDIAN
+    table = {
+        3: (ks.KS_ARCH_X86, ks.KS_MODE_32),
+        62: (ks.KS_ARCH_X86, ks.KS_MODE_64),
+        40: (ks.KS_ARCH_ARM, ks.KS_MODE_ARM | endian),
+        183: (ks.KS_ARCH_ARM64, endian),
+    }
+    if machine not in table:
+        raise ReError(
+            f"ELF 架构 {machine:#x} 不支持 asm 汇编",
+            hint="目前支持 x86/x64/ARM/ARM64；其它架构请把汇编结果手抄进 bytes 字段",
+        )
+    return table[machine]
+
+
+def _payload_bytes(op: dict, state, what: str, key: str = "bytes") -> bytes:
+    """读 op 的 bytes/asm 字段：asm 优先，两者都给时按 asm 并告警。"""
+    asm = op.get("asm")
+    if asm is not None:
+        if op.get(key) is not None and state is not None:
+            state.warn(f"{what} 同时给了 asm 和 {key}，按 asm 处理")
+        bits = getattr(state.image, "bits", 64) if state is not None else 64
+        arch, mode = _asm_mode_from_bits(bits)
+        return _asm_bytes(asm, arch, mode, f"{what}.asm")
+    return _hex_bytes(op.get(key), f"{what}.{key}")
 
 
 def _section_name(value, where: str) -> bytes:
@@ -538,7 +612,7 @@ class _State:
 
 def _op_patch(state: _State, op: dict, where: str) -> None:
     image = state.image
-    data = _hex_bytes(op.get("bytes"), f"{where}.bytes")
+    data = _payload_bytes(op, state, where)
     if not data:
         raise ReError(
             f"{where}.bytes 是空的",
@@ -575,10 +649,13 @@ def _section_payload(op: dict, where: str, state: _State) -> bytes:
     if op.get("bytes") is not None:
         if op.get("file") is not None:
             state.warn(f"{where} 同时给了 bytes 和 file，按 bytes 处理")
-        payload = _hex_bytes(op["bytes"], f"{where}.bytes")
+        payload = _payload_bytes(op, state, where)
+    elif op.get("asm") is not None:
+        payload = _payload_bytes(op, state, where)
     elif op.get("file") is not None:
         source = Path(str(op["file"]))
         try:
+            # patch 操作要整份洞代码写进二进制（豁免流式/截断），有上限由计划文件约束
             payload = source.read_bytes()
         except FileNotFoundError:
             raise ReError(
@@ -709,6 +786,115 @@ def _rel32(instr_va: int, target_va: int, what: str) -> bytes:
     return struct.pack("<i", delta)
 
 
+# --------------------------------------------------------------------------
+# ARM64：4 字节定长指令，B/BL 相对跳转 ±128MB，ADRP+ADD 字面量池重定位
+# --------------------------------------------------------------------------
+
+ARM64_WORD = 4
+ARM64_BRANCH_RANGE = 128 << 20  # imm26 有符号 ×4 = ±128 MiB
+
+
+def _arm64_branch(instr_va: int, target_va: int, link: bool = False, what: str = "ARM64 跳转") -> bytes:
+    """编码一条 B（link=False）或 BL（link=True）指令，超 ±128MB 明确拒绝。"""
+    delta = target_va - instr_va
+    if delta % 4:
+        raise ReError(f"{what} 的目标 {target_va:#x} 不是 4 字节对齐", hint="ARM64 指令必须 4 字节对齐")
+    if not -ARM64_BRANCH_RANGE <= delta < ARM64_BRANCH_RANGE:
+        raise ReError(
+            f"{what} 的距离 {delta:#x} 超出 ±{ARM64_BRANCH_RANGE >> 20}MB（ARM64 B/BL 范围）",
+            hint="把代码洞放得离 detour 点更近（128MB 内）",
+        )
+    imm26 = (delta // 4) & 0x03FFFFFF
+    opcode = 0x94000000 if link else 0x14000000
+    return struct.pack("<I", opcode | imm26)
+
+
+def _arm64_decode(raw: bytes, va: int):
+    """用 capstone 解码 ARM64 指令；需要 detail 才能拿到 imm/寄存器。"""
+    from capstone import CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN, Cs
+
+    md = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
+    md.detail = True
+    return list(md.disasm(raw, va))
+
+
+def _arm64_insn_boundary(raw: bytes, va: int) -> int:
+    """从 va 开始线性解码，返回要覆盖的完整指令字节数（≥4，ADRP+ADD 成对覆盖）。"""
+    import capstone.arm64_const as a
+
+    insns = _arm64_decode(raw[:64], va)
+    if not insns:
+        raise ReError(f"ARM64 detour 点 {va:#x} 解不出指令", hint="确认 at 是代码、4 字节对齐")
+    total = 0
+    for i, insn in enumerate(insns):
+        total += insn.size
+        if total < ARM64_WORD:
+            continue
+        # 刚覆盖的这条是 ADRP 且下一条是 ADD → 成对覆盖，否则字面量引用被 B 截断
+        if insn.id == a.ARM64_INS_ADRP and i + 1 < len(insns) and insns[i + 1].id == a.ARM64_INS_ADD:
+            total += insns[i + 1].size
+        break
+    return total
+
+
+def _arm64_relocate(insns, old_va: int, new_va: int, where: str) -> bytes:
+    """搬运 ARM64 指令并重定位 ADRP+ADD 字面量池引用。
+
+    ADRP 取页基址、紧随的 ADD 加页内偏移；两者合起来指向一个绝对地址。
+    搬到新位置后，重新算页基址（ADRP 的 imm21，±4GB）与页内偏移（ADD 的 imm12），
+    超范围明确拒绝。B/BL 也按新位置重算相对位移。
+    """
+    import capstone.arm64_const as a
+
+    out = bytearray()
+    i = 0
+    while i < len(insns):
+        insn = insns[i]
+        raw = bytearray(insn.bytes)
+        new_insn_va = new_va + (insn.address - old_va)
+
+        if insn.id == a.ARM64_INS_ADRP and i + 1 < len(insns):
+            nxt = insns[i + 1]
+            if nxt.id == a.ARM64_INS_ADD and len(nxt.operands) >= 3:
+                # ADRP 的目标页 + ADD 的页内偏移 = 实际引用地址
+                page = insn.operands[1].imm
+                low = nxt.operands[2].imm
+                target = page + low
+                # 新位置：ADRP 页对齐 + ADD 低 12 位
+                new_page = target & ~0xFFF
+                new_low = target & 0xFFF
+                adrp_delta = new_page - (new_insn_va & ~0xFFF)
+                if not -(1 << 31) <= adrp_delta < (1 << 31):
+                    raise ReError(
+                        f"{where} 的 ADRP+ADD 字面量 {target:#x} 搬到 {new_insn_va:#x} 后超 ±4GB",
+                        hint="把代码洞放得离原代码更近",
+                    )
+                immhi = (adrp_delta >> 12) & 0x7FFFF
+                rd = insn.operands[0].reg
+                raw[:] = struct.pack("<I", 0x90000000 | (immhi << 5) | (rd & 0x1F))
+                out += raw
+                # 下一个 ADD：重算 imm12（低 12 位直接放，不移位）
+                nxt_raw = bytearray(nxt.bytes)
+                add_rd = nxt.operands[0].reg
+                add_rn = nxt.operands[1].reg
+                nxt_raw[:] = struct.pack("<I", 0x91000000 | ((new_low & 0xFFF) << 10) |
+                                        ((add_rn & 0x1F) << 5) | (add_rd & 0x1F))
+                out += nxt_raw
+                i += 2
+                continue
+
+        if insn.id in (a.ARM64_INS_B, a.ARM64_INS_BL):
+            target = insn.operands[0].imm
+            out += _arm64_branch(new_insn_va, target, insn.id == a.ARM64_INS_BL,
+                                 f"{where} 的 {insn.mnemonic}")
+            i += 1
+            continue
+
+        out += raw
+        i += 1
+    return bytes(out)
+
+
 def _rel_branch(raw: bytearray):
     """识别 x86 相对分支，返回 (宽度, 字段偏移, 类别)。"""
     if not raw:
@@ -799,7 +985,12 @@ def _op_detour(state: _State, op: dict, where: str) -> None:
     raw_code = op.get("code")
     if raw_code is None:
         raw_code = op.get("bytes")       # 允许把补丁代码写成 bytes
-    code = _hex_bytes(raw_code, f"{where}.code")
+    if op.get("asm") is not None:
+        bits = image.bits
+        arch, mode = _asm_mode_from_bits(bits)
+        code = _asm_bytes(op["asm"], arch, mode, f"{where}.asm")
+    else:
+        code = _hex_bytes(raw_code, f"{where}.code")
     note = str(op.get("note") or "")
     allow_unaligned = bool(op.get("allow_unaligned"))
     at_offset = image.va_to_offset(at, JUMP_SIZE)
@@ -913,6 +1104,7 @@ def _read_target(target: Path) -> bytes:
             hint="指向具体的 exe/dll，不要指目录",
         )
     try:
+        # patch 要整份目标做内存镜像并原子写回（豁免流式/截断）
         raw = target.read_bytes()
     except OSError as exc:
         raise ReError(
@@ -946,6 +1138,7 @@ def _write_atomic(target: Path, payload: bytes) -> None:
 def _verify(target: Path, expected: bytes, changes: list[dict]) -> tuple[bool, list[str]]:
     """重新读回文件，逐条断言写入的字节确实落地。"""
     try:
+        # 自检要整份回读与内存镜像逐字节比对（豁免流式/截断）
         actual = target.read_bytes()
     except OSError as exc:
         return False, [f"自检读不回 {target}：{exc}"]
@@ -1041,6 +1234,122 @@ def _elf_va_to_offset(raw: bytes, va: int, size: int) -> int:
     )
 
 
+def _elf_is_arm64(raw: bytes) -> bool:
+    """看 ELF e_machine 是不是 AArch64（183）。"""
+    if len(raw) < 20 or raw[:4] != b"\x7fELF":
+        return False
+    little = raw[5] == 1
+    machine = int.from_bytes(raw[18:20], "little" if little else "big")
+    return machine == 183
+
+
+def _elf_cave_va(raw: bytes, cave_offset: int) -> int:
+    """把追加到文件尾的 cave 偏移映射成 VA（按最后一个 PT_LOAD）。"""
+    import io
+
+    from elftools.elf.elffile import ELFFile
+
+    with ELFFile(io.BytesIO(raw)) as elf:
+        segments = [s for s in elf.iter_segments() if s["p_type"] == "PT_LOAD"]
+    if not segments:
+        raise ReError("ELF 没有 PT_LOAD 段，装不了 ARM64 detour", hint="先 re elf 看段表")
+    seg = max(segments, key=lambda s: int(s["p_offset"]) + int(s["p_filesz"]))
+    va = int(seg["p_vaddr"]) + (cave_offset - int(seg["p_offset"]))
+    if va < 0 or va & 3:
+        raise ReError(f"cave VA {va:#x} 不合法（负数或非 4 字节对齐）", hint="检查 ELF 段布局")
+    return va
+
+
+def _elf_extend_load_for_cave(data: bytearray, raw: bytes, cave_offset: int,
+                              cave_len: int) -> tuple[int, dict]:
+    """扩展最后一个 PT_LOAD 的 p_filesz/p_memsz 覆盖追加的代码洞。
+
+    否则 loader 不会映射洞所在 VA，B 跳板会跳进未映射/被清零内存而 SIGSEGV。
+    返回 (段索引, 描述变更的 extra)。
+    """
+    import io
+
+    from elftools.elf.elffile import ELFFile
+
+    with ELFFile(io.BytesIO(raw)) as elf:
+        segs = [(i, s) for i, s in enumerate(elf.iter_segments())
+                if s["p_type"] == "PT_LOAD"]
+    if not segs:
+        raise ReError("ELF 没有 PT_LOAD 段，无法扩展代码洞映射", hint="先 re elf 看段表")
+    idx, seg = max(segs, key=lambda is_: int(is_[1]["p_offset"]) + int(is_[1]["p_filesz"]))
+    p_offset = int(seg["p_offset"])
+    p_filesz = int(seg["p_filesz"])
+    p_memsz = int(seg["p_memsz"])
+    end = cave_offset + cave_len
+    new_filesz = max(p_filesz, end - p_offset)
+    new_memsz = max(p_memsz, new_filesz)
+
+    # ELF 头：e_ident[4]=class(1=32/2=64), [5]=data(1=LE/2=BE)。
+    is64 = len(raw) > 4 and raw[4] == 2
+    endian = "little" if (len(raw) > 5 and raw[5] == 1) else "big"
+    e_phoff_off, e_phoff_size = (32, 8) if is64 else (28, 4)
+    e_phentsize_off = 54 if is64 else 42
+    phoff = int.from_bytes(raw[e_phoff_off:e_phoff_off + e_phoff_size], endian)
+    phentsize = int.from_bytes(raw[e_phentsize_off:e_phentsize_off + 2], endian)
+    phdr = phoff + idx * phentsize
+    fs_off, ms_off, fs_size = (32, 40, 8) if is64 else (16, 20, 4)
+    data[phdr + fs_off:phdr + fs_off + fs_size] = new_filesz.to_bytes(fs_size, endian)
+    data[phdr + ms_off:phdr + ms_off + fs_size] = new_memsz.to_bytes(fs_size, endian)
+    return idx, {
+        "load_segment": idx,
+        "p_filesz": {"before": p_filesz, "after": new_filesz},
+        "p_memsz": {"before": p_memsz, "after": new_memsz},
+    }
+
+
+def _op_elf_arm64_detour(data: bytearray, raw: bytes, op: dict, where: str,
+                         changes: list, warnings: list) -> None:
+    """ARM64 ELF 的 detour：B 跳到文件尾代码洞，洞里重定位原指令后 B 回来。"""
+    at = _int(op.get("at"), f"{where}.at")
+    if at & 3:
+        raise ReError(f"{where}.at {at:#x} 不是 4 字节对齐", hint="ARM64 指令地址必须 4 对齐")
+    at_offset = _elf_va_to_offset(bytes(data), at, ARM64_WORD)
+    n = _arm64_insn_boundary(bytes(data[at_offset:at_offset + 64]), at)
+    original = bytes(data[at_offset:at_offset + n])
+    insns = _arm64_decode(original, at)
+
+    if op.get("asm") is not None:
+        arch, mode = _asm_mode_from_elf(raw)
+        code = _asm_bytes(op["asm"], arch, mode, f"{where}.asm")
+    else:
+        raw_code = op.get("code") if op.get("code") is not None else op.get("bytes")
+        code = _hex_bytes(raw_code, f"{where}.code")
+    if not code:
+        raise ReError(f"{where} 的补丁代码是空的", hint="至少给 4 字节 ARM64 指令")
+
+    # 追加到文件尾，4 字节对齐
+    while len(data) & 3:
+        data.append(0)
+    cave_offset = len(data)
+    cave_va = _elf_cave_va(raw, cave_offset)
+    moved = _arm64_relocate(insns, at, cave_va + len(code), where)
+    back_from = cave_va + len(code) + len(moved)
+    stub = code + moved + _arm64_branch(back_from, at + n, False, f"{where} 回跳")
+
+    data.extend(stub)
+    # 关键：把代码洞纳入最后一个 PT_LOAD 的映射，否则 loader 不会映射该 VA，
+    # B 跳板跳过去就是未映射/被清零内存 → 运行时 SIGSEGV。
+    _, load_ext = _elf_extend_load_for_cave(data, raw, cave_offset, len(stub))
+    changes.append(_change(
+        "detour", "detour.cave", cave_offset, b"", stub,
+        f"ARM64 代码洞：{len(code)} 字节补丁 + {len(moved)} 字节重定位原指令 + B 回跳 {at + n:#x}",
+        va=cave_va, cave_va=cave_va, n=n, load_extension=load_ext,
+    ))
+    jump = _arm64_branch(at, cave_va, False, f"{where} 前跳")
+    before_at = bytes(data[at_offset:at_offset + n])
+    data[at_offset:at_offset + n] = jump + b"\x1f\x20\x03\xd5" * ((n - 4) // 4)  # NOP 填充
+    changes.append(_change(
+        "detour", "detour.site", at_offset, before_at, bytes(data[at_offset:at_offset + n]),
+        f"ARM64 B 跳到 {cave_va:#x}，其余字节 NOP",
+        va=at, cave_va=cave_va, n=n, target=at + n,
+    ))
+
+
 def _apply_elf(target: Path, raw: bytes, ops: list, dry_run: bool) -> dict:
     """ELF（含 Android 的 .so）只支持按 offset/va 改字节。
 
@@ -1059,12 +1368,24 @@ def _apply_elf(target: Path, raw: bytes, ops: list, dry_run: bool) -> dict:
                 hint='每条操作是一个 JSON 对象，形如 {"kind": "patch", "offset": "0x100", "bytes": "90"}',
             )
         kind = op.get("kind")
+        if kind == "detour":
+            if not _elf_is_arm64(raw):
+                raise ReError(
+                    f"{where} 的 detour 只支持 ARM64 ELF（当前不是 AArch64）",
+                    hint="x86/x64 用 PE detour；ARM64 ELF 才能装 B/BL 跳板",
+                )
+            _op_elf_arm64_detour(data, raw, op, where, changes, warnings)
+            continue
         if kind != "patch":
             raise ReError(
                 f"{where} 的 kind 是 {kind!r}，ELF 只支持 patch",
-                hint="ELF 没有 PE 节表；要加节/装跳板请对 PE 用 add_section/detour",
+                hint="ARM64 ELF 还支持 detour（B/BL 跳板）；x86/x64 用 PE 的 add_section/detour",
             )
-        payload = _hex_bytes(op.get("bytes"), f"{where}.bytes")
+        if op.get("asm") is not None:
+            arch, mode = _asm_mode_from_elf(raw)
+            payload = _asm_bytes(op["asm"], arch, mode, f"{where}.asm")
+        else:
+            payload = _hex_bytes(op.get("bytes"), f"{where}.bytes")
         if not payload:
             raise ReError(
                 f"{where}.bytes 是空的",

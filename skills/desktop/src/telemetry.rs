@@ -311,6 +311,21 @@ pub fn watch_cmd(args: &Args) -> Result<Value> {
     let title = args.opt("--title");
     let include_hidden = args.has("--all");
 
+    // watch --uia：订阅目标窗口子树的 UIA 结构变化事件（补轮询漏掉的瞬时控件）。
+    if args.has("--uia") {
+        let id = args.opt("--window").ok_or_else(|| {
+            DeskError::new("BAD_ARGS", "watch --uia 必须给 --window <id>")
+                .with_suggestion("例：desk watch --uia --window w-1234 --seconds 5")
+        })?;
+        let hwnd = win::parse_window_id(&id)?;
+        let events = crate::uia::watch_uia_events(hwnd, Duration::from_secs_f64(seconds))?;
+        return Ok(json!({
+            "seconds": seconds,
+            "source": "uia-events",
+            "events": events,
+        }));
+    }
+
     // 内部始终扫全量：否则"可见 → 隐藏"会被误报成 remove，看不到 hidden/shown。
     let mut scanner = Scanner::new(true);
     let started = Instant::now();

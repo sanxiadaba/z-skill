@@ -3,8 +3,9 @@
 //! 设计要点：
 //! - 属性统一走 CacheRequest：一个元素只回一次跨进程调用，整棵树在百毫秒级完成。
 //! - 快照是扁平的（带 depth），比嵌套树省一半 token。
-//! - 元素身份 = 路径 + (角色, 名字, automation_id, 矩形)；同名控件靠路径和矩形区分，
-//!   所以"窗口里有两个同名按钮"不再是死路。
+//! - 元素身份 = 路径 + (角色, 名字, automation_id)，快路径再校验矩形；同名控件靠路径和
+//!   矩形区分，所以"窗口里有两个同名按钮"不再是死路。矩形只在快路径（按路径取元素）
+//!   校验；locate 兜底仍按身份唯一命中 + 矩形重叠消歧，避免窗口整体移动后 ref 全失效。
 
 use crate::error::{DeskError, Result};
 use crate::win::Rect;
@@ -15,17 +16,23 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
-    IUIAutomationLegacyIAccessiblePattern, IUIAutomationScrollItemPattern,
-    IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
-    IUIAutomationTreeWalker, IUIAutomationValuePattern, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
-    UIA_ExpandCollapsePatternId, UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId,
+    IUIAutomationExpandCollapsePattern, IUIAutomationGridItemPattern, IUIAutomationGridPattern,
+    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+    IUIAutomationRangeValuePattern, IUIAutomationScrollItemPattern, IUIAutomationScrollPattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationSelectionPattern,
+    IUIAutomationStructureChangedEventHandler, IUIAutomationStructureChangedEventHandler_Impl,
+    IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
+    IUIAutomationVirtualizedItemPattern, StructureChangeType, TreeScope_Subtree,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
+    UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_GridItemPatternId,
+    UIA_GridPatternId, UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId,
     UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_LegacyIAccessiblePatternId,
-    UIA_NamePropertyId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
-    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
-    UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
+    UIA_NamePropertyId, UIA_RangeValuePatternId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
+    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SelectionPatternId,
+    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
+    UIA_ValueValuePropertyId, UIA_VirtualizedItemPatternId,
 };
+use windows::core::implement;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Node {
@@ -69,7 +76,7 @@ fn rect_from(r: RECT) -> Rect {
     }
 }
 
-fn overlap_ratio(a: &Rect, b: &Rect) -> f32 {
+pub(crate) fn overlap_ratio(a: &Rect, b: &Rect) -> f32 {
     let x = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
     let y = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
     if x <= 0 || y <= 0 {
@@ -79,6 +86,91 @@ fn overlap_ratio(a: &Rect, b: &Rect) -> f32 {
     let area_a = (a.width.max(1) * a.height.max(1)) as f32;
     let area_b = (b.width.max(1) * b.height.max(1)) as f32;
     inter / area_a.min(area_b)
+}
+
+/// 快路径矩形匹配阈值：中心距离容差（像素），以及矩形重叠比例下限。
+/// 二者取"或"：窗口整体平移时中心距会超但重叠接近 1，控件尺寸大变时相反。
+pub(crate) const RECT_CENTER_TOLERANCE_PX: i64 = 8;
+pub(crate) const RECT_OVERLAP_MIN: f32 = 0.5;
+
+/// 快照矩形与实时矩形是否指向同一个元素（纯函数，便于单测标定阈值）。
+/// 任一边矩形为空都无法比较，直接判否——调用方会退回 locate 兜底。
+pub(crate) fn rect_matches(snapshot: &Rect, fresh: &Rect) -> bool {
+    if snapshot.is_empty() || fresh.is_empty() {
+        return false;
+    }
+    let (sx, sy) = snapshot.center();
+    let (fx, fy) = fresh.center();
+    let dx = (sx - fx) as i64;
+    let dy = (sy - fy) as i64;
+    if dx * dx + dy * dy <= RECT_CENTER_TOLERANCE_PX * RECT_CENTER_TOLERANCE_PX {
+        return true;
+    }
+    overlap_ratio(snapshot, fresh) > RECT_OVERLAP_MIN
+}
+
+/// 身份判定（纯函数）：角色 + automation_id/名字，快路径可选加矩形校验。
+///
+/// `fresh_rect=None` 有两种含义：候选元素取不到矩形，或快照节点本身没有矩形。
+/// 后者由调用方通过 `check_rect && !node.rect.is_empty()` 排除，因此这里只需
+/// 在 check_rect 为真且快照有矩形时要求 fresh 存在且匹配。
+pub(crate) fn identity_ok_for(
+    candidate_role: &str,
+    candidate_name: &str,
+    candidate_auto: &str,
+    node: &Node,
+    fresh_rect: Option<&Rect>,
+    check_rect: bool,
+) -> bool {
+    if candidate_role != node.role {
+        return false;
+    }
+    let identity = if !node.automation_id.is_empty() {
+        candidate_auto == node.automation_id
+    } else {
+        candidate_name == node.name
+    };
+    if !identity {
+        return false;
+    }
+    if check_rect && !node.rect.is_empty() {
+        return fresh_rect.is_some_and(|r| rect_matches(&node.rect, r));
+    }
+    true
+}
+
+/// RangeValue 数值转字符串：整数不带小数点，非整数保留最多 6 位。
+/// 供 `value_matches` 回读比对，避免 1.0 / "1" 这种假不一致。
+/// 扩展 Pattern 的 token 名（纯函数，便于单测与文档对齐）。
+pub(crate) fn pattern_tokens(
+    range: bool,
+    selection: bool,
+    realize: bool,
+    grid: bool,
+    grid_item: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (present, token) in [
+        (range, "range"),
+        (selection, "selection"),
+        (realize, "realize"),
+        (grid, "grid"),
+        (grid_item, "griditem"),
+    ] {
+        if present {
+            out.push(token.to_string());
+        }
+    }
+    out
+}
+
+pub(crate) fn format_range_value(v: f64) -> String {
+    if v.is_finite() && v.fract() == 0.0 {
+        format!("{}", v as i64)
+    } else {
+        let s = format!("{v:.6}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
 }
 
 pub fn role_name(control_type: i32) -> &'static str {
@@ -185,6 +277,11 @@ impl Uia {
                 UIA_ScrollPatternId,
                 UIA_ScrollItemPatternId,
                 UIA_LegacyIAccessiblePatternId,
+                UIA_RangeValuePatternId,
+                UIA_SelectionPatternId,
+                UIA_VirtualizedItemPatternId,
+                UIA_GridPatternId,
+                UIA_GridItemPatternId,
             ] {
                 let _ = cache.AddPattern(id);
             }
@@ -393,6 +490,21 @@ impl Uia {
             {
                 out.push("legacy".to_string());
             }
+            // 扩展模式：只登记 token，读操作走 Current* 实时接口（缓存值会过期）。
+            out.extend(pattern_tokens(
+                el.GetCachedPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+                    .is_ok(),
+                el.GetCachedPatternAs::<IUIAutomationSelectionPattern>(UIA_SelectionPatternId)
+                    .is_ok(),
+                el.GetCachedPatternAs::<IUIAutomationVirtualizedItemPattern>(
+                    UIA_VirtualizedItemPatternId,
+                )
+                .is_ok(),
+                el.GetCachedPatternAs::<IUIAutomationGridPattern>(UIA_GridPatternId)
+                    .is_ok(),
+                el.GetCachedPatternAs::<IUIAutomationGridItemPattern>(UIA_GridItemPatternId)
+                    .is_ok(),
+            ));
         }
         (out, value, checked, selected)
     }
@@ -416,22 +528,29 @@ impl Uia {
             }
             cur = child;
         }
-        if self.identity_ok(&cur, node) {
+        if self.identity_ok(&cur, node, true) {
             Some(cur)
         } else {
             None
         }
     }
 
-    fn identity_ok(&self, el: &IUIAutomationElement, node: &Node) -> bool {
-        if self.role_of(el) != node.role {
-            return false;
-        }
-        let auto = self.automation_id_of(el);
-        if !node.automation_id.is_empty() {
-            return auto == node.automation_id;
-        }
-        self.name_of(el) == node.name
+    /// check_rect=true 只用于快路径：矩形对不上就拒绝，交给 locate 重新定位。
+    /// check_rect=false 用于 locate 的 collect，保持原有身份匹配不变。
+    fn identity_ok(&self, el: &IUIAutomationElement, node: &Node, check_rect: bool) -> bool {
+        let role = self.role_of(el);
+        // 只在需要的字段上做跨进程调用：collect 阶段不为每个元素多读一次矩形。
+        let (name, auto) = if node.automation_id.is_empty() {
+            (self.name_of(el), String::new())
+        } else {
+            (String::new(), self.automation_id_of(el))
+        };
+        let fresh = if check_rect && !node.rect.is_empty() {
+            self.rect_of(el)
+        } else {
+            None
+        };
+        identity_ok_for(&role, &name, &auto, node, fresh.as_ref(), check_rect)
     }
 
     pub fn role_of(&self, el: &IUIAutomationElement) -> String {
@@ -462,10 +581,93 @@ impl Uia {
 
     pub fn value_of(&self, el: &IUIAutomationElement) -> Option<String> {
         unsafe {
+            if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+                return p.CurrentValue().ok().map(|b| b.to_string());
+            }
+            // RangeValue（滑杆 / 数字框）没有 ValuePattern，数值就是它的 value。
             let p = el
-                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
                 .ok()?;
-            p.CurrentValue().ok().map(|b| b.to_string())
+            p.CurrentValue().ok().map(format_range_value)
+        }
+    }
+
+    /// RangeValue 的 (当前值, 最小, 最大, 只读)。
+    pub fn range_info(&self, el: &IUIAutomationElement) -> Option<(f64, f64, f64, bool)> {
+        unsafe {
+            let p = el
+                .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+                .ok()?;
+            Some((
+                p.CurrentValue().ok()?,
+                p.CurrentMinimum().ok()?,
+                p.CurrentMaximum().ok()?,
+                p.CurrentIsReadOnly().ok()?.as_bool(),
+            ))
+        }
+    }
+
+    pub fn set_range(&self, el: &IUIAutomationElement, value: f64) -> Result<()> {
+        unsafe {
+            let p = el
+                .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+                .map_err(|e| DeskError::new("NO_PATTERN", format!("该元素不支持 range：{e}")))?;
+            if p.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(false) {
+                return Err(DeskError::new(
+                    "NO_PATTERN",
+                    "该 range 元素只读，无法设置数值",
+                ));
+            }
+            p.SetValue(value)
+                .map_err(|e| DeskError::new("ACTION_FAILED", format!("SetValue(range) 失败：{e}")))
+        }
+    }
+
+    /// Selection 容器：(可多选, 必须选中, 当前选中数)。
+    pub fn selection_info(&self, el: &IUIAutomationElement) -> Option<(bool, bool, usize)> {
+        unsafe {
+            let p = el
+                .GetCurrentPatternAs::<IUIAutomationSelectionPattern>(UIA_SelectionPatternId)
+                .ok()?;
+            let count = p.GetCurrentSelection().ok()?.Length().ok()?;
+            Some((
+                p.CurrentCanSelectMultiple().ok()?.as_bool(),
+                p.CurrentIsSelectionRequired().ok()?.as_bool(),
+                count.max(0) as usize,
+            ))
+        }
+    }
+
+    /// 把虚拟化列表项实体化（配合 scrollitem）。
+    pub fn realize(&self, el: &IUIAutomationElement) -> Result<()> {
+        unsafe {
+            let p = el
+                .GetCurrentPatternAs::<IUIAutomationVirtualizedItemPattern>(
+                    UIA_VirtualizedItemPatternId,
+                )
+                .map_err(|e| DeskError::new("NO_PATTERN", format!("该元素不支持 realize：{e}")))?;
+            p.Realize()
+                .map_err(|e| DeskError::new("ACTION_FAILED", format!("Realize 失败：{e}")))
+        }
+    }
+
+    /// Grid 容器：(行数, 列数)。
+    pub fn grid_info(&self, el: &IUIAutomationElement) -> Option<(i32, i32)> {
+        unsafe {
+            let p = el
+                .GetCurrentPatternAs::<IUIAutomationGridPattern>(UIA_GridPatternId)
+                .ok()?;
+            Some((p.CurrentRowCount().ok()?, p.CurrentColumnCount().ok()?))
+        }
+    }
+
+    /// GridItem 单元格：(行, 列)。
+    pub fn grid_item_info(&self, el: &IUIAutomationElement) -> Option<(i32, i32)> {
+        unsafe {
+            let p = el
+                .GetCurrentPatternAs::<IUIAutomationGridItemPattern>(UIA_GridItemPatternId)
+                .ok()?;
+            Some((p.CurrentRow().ok()?, p.CurrentColumn().ok()?))
         }
     }
 
@@ -517,7 +719,7 @@ impl Uia {
         }
         let mut child = unsafe { walker.GetFirstChildElement(parent) };
         while let Ok(el) = child {
-            if self.identity_ok(&el, want) {
+            if self.identity_ok(&el, want, false) {
                 let rect = unsafe { el.CurrentBoundingRectangle() }
                     .map(rect_from)
                     .unwrap_or(Rect {
@@ -660,4 +862,121 @@ impl Uia {
             r.map_err(|e| DeskError::new("ACTION_FAILED", format!("展开/折叠失败：{e}")))
         }
     }
+}
+
+// ---- UIA 事件订阅（watch --uia）----
+
+/// 结构变化事件的 kind，纯映射便于单测。
+pub(crate) fn structure_change_kind(code: i32) -> &'static str {
+    match code {
+        0 => "child-added",
+        1 => "child-removed",
+        2 => "children-invalidated",
+        3 => "children-bulk-added",
+        4 => "children-bulk-removed",
+        5 => "children-reordered",
+        _ => "structure-changed",
+    }
+}
+
+#[implement(IUIAutomationStructureChangedEventHandler)]
+struct StructureSink {
+    tx: std::sync::Mutex<std::sync::mpsc::Sender<serde_json::Value>>,
+}
+
+impl IUIAutomationStructureChangedEventHandler_Impl for StructureSink_Impl {
+    fn HandleStructureChangedEvent(
+        &self,
+        sender: windows::core::Ref<'_, IUIAutomationElement>,
+        changetype: StructureChangeType,
+        _runtimeid: *const windows::Win32::System::Com::SAFEARRAY,
+    ) -> windows::core::Result<()> {
+        let name = sender
+            .as_ref()
+            .and_then(|el| unsafe { el.CurrentName() }.ok())
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let event = serde_json::json!({
+            "kind": structure_change_kind(changetype.0),
+            "name": name,
+            "t_ms": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+        });
+        let _ = self.tx.lock().map(|g| g.send(event));
+        Ok(())
+    }
+}
+
+/// 订阅目标窗口子树的 UIA 结构变化事件，收集 duration 内的事件。
+/// COM 事件回调发生在 UIA 自己的线程，主线程只做 recv_timeout 等待，不在 MTA 里跑消息泵。
+pub fn watch_uia_events(
+    hwnd: HWND,
+    duration: std::time::Duration,
+) -> Result<Vec<serde_json::Value>> {
+    // UIA 事件路径不经 Uia::new()，必须自己初始化 COM（MTA：回调在 UIA 线程，
+    // 主线程只 recv_timeout 不泵消息泵，STA 会让事件永远不触发）。
+    unsafe {
+        windows::Win32::System::Com::CoInitializeEx(None, COINIT_MULTITHREADED)
+            .ok()
+            .map_err(|e| DeskError::new("UIA_INIT", format!("初始化 COM 失败：{e}")))?;
+    }
+    let result = watch_uia_events_inner(hwnd, duration);
+    unsafe { windows::Win32::System::Com::CoUninitialize() };
+    result
+}
+
+fn watch_uia_events_inner(
+    hwnd: HWND,
+    duration: std::time::Duration,
+) -> Result<Vec<serde_json::Value>> {
+    let automation = unsafe {
+        windows::Win32::System::Com::CoCreateInstance::<_, IUIAutomation>(
+            &windows::Win32::UI::Accessibility::CUIAutomation,
+            None,
+            windows::Win32::System::Com::CLSCTX_INPROC_SERVER,
+        )
+    }
+    .map_err(|e| DeskError::new("UIA_INIT", format!("初始化 UIA 事件失败：{e}")))?;
+    let root = unsafe { automation.ElementFromHandle(hwnd) }
+        .map_err(|e| DeskError::new("UIA_FAILED", format!("读取窗口 UIA 根节点失败：{e}")))?;
+    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+    let sink: windows::core::ComObject<StructureSink> =
+        windows::core::ComObject::new(StructureSink {
+            tx: std::sync::Mutex::new(tx),
+        });
+    let handler: IUIAutomationStructureChangedEventHandler = sink
+        .cast()
+        .map_err(|e| DeskError::new("UIA_FAILED", format!("转换 UIA 事件处理器失败：{e}")))?;
+    unsafe { automation.AddStructureChangedEventHandler(&root, TreeScope_Subtree, None, &handler) }
+        .map_err(|e| DeskError::new("UIA_FAILED", format!("注册 UIA 事件失败：{e}")))?;
+
+    let started_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let deadline = std::time::Instant::now() + duration;
+    let mut events = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(left) {
+            Ok(ev) => events.push(ev),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    unsafe {
+        let _ = automation.RemoveStructureChangedEventHandler(&root, &handler);
+    }
+    // 回调里的 t_ms 是绝对 epoch；改成相对采样开始，和标准 watch 的 t_ms 语义一致。
+    for ev in &mut events {
+        if let Some(abs) = ev.get("t_ms").and_then(|v| v.as_u64()) {
+            ev["t_ms"] = serde_json::json!(abs.saturating_sub(started_epoch));
+        }
+    }
+    Ok(events)
 }

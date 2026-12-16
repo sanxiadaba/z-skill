@@ -52,7 +52,7 @@ fn main() {
         return;
     }
 
-    match run(&argv) {
+    match run_ctx(&argv, result_file.as_deref(), true) {
         Ok((cmd, data)) => {
             let restored = settle_foreground(fg0, &cmd);
             let envelope = json!({
@@ -60,7 +60,10 @@ fn main() {
                 "ok": true,
                 "command": cmd,
                 "elapsed_ms": started.elapsed().as_millis() as u64,
-                "side_effects": { "foreground_restored": restored },
+                "side_effects": {
+                    "foreground_restored": restored.restored(),
+                    "foreground_stolen": restored.stolen(),
+                },
                 "data": data,
             });
             emit(&envelope, result_file.as_deref(), pretty);
@@ -73,7 +76,10 @@ fn main() {
                 "ok": false,
                 "command": cmd,
                 "elapsed_ms": started.elapsed().as_millis() as u64,
-                "side_effects": { "foreground_restored": restored },
+                "side_effects": {
+                    "foreground_restored": restored.restored(),
+                    "foreground_stolen": restored.stolen(),
+                },
                 "error": e.to_json(),
             });
             emit(&envelope, result_file.as_deref(), pretty);
@@ -82,7 +88,31 @@ fn main() {
     }
 }
 
-/// 命令结束后把前台还原回去（guard 命令本身除外），返回是否真的还原了。
+/// 命令结束后把前台还原回去（guard 命令本身除外），返回前台三态。
+/// 动作内部 foreground guard 已经处理过的抢占通过 last_foreground_state 汇入同一判定。
+fn settle_foreground(fg0: HWND, cmd: &str) -> input::ForegroundState {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
+    if fg0.0.is_null() {
+        return input::last_foreground_state();
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    if fg == fg0 {
+        return input::last_foreground_state();
+    }
+    // 只有两种情况还原：命令本身声明"可能引起前台变化"（launch），
+    // 或者当前前台正好是我们这次碰过的窗口。用户自己切走的不动。
+    let declared = commands::restore_any_foreground(cmd);
+    if !declared && !win::touched_windows().contains(&(fg.0 as usize)) {
+        return input::last_foreground_state();
+    }
+    unsafe {
+        let _ = SetForegroundWindow(fg0);
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    let now = unsafe { GetForegroundWindow() };
+    input::classify_foreground(fg0, now, now == fg0)
+}
+
 /// 看门狗预算：命令自己声明了超时（--timeout-ms / --seconds）就按它加余量，
 /// 否则用 DESK_WATCHDOG_MS 或默认 60 秒。不按命令名特判。
 fn watchdog_budget(args: &Args) -> Duration {
@@ -101,7 +131,7 @@ fn watchdog_budget(args: &Args) -> Duration {
     Duration::from_millis(from_env.unwrap_or(60_000).max(5_000))
 }
 
-fn start_watchdog(limit: Duration) {
+fn start_watchdog(limit: Duration, result_file: Option<std::path::PathBuf>) {
     std::thread::spawn(move || {
         std::thread::sleep(limit);
         let envelope = json!({
@@ -119,31 +149,10 @@ fn start_watchdog(limit: Duration) {
                 "suggestion": "先 `desk status` / `desk windows` 确认目标状态；必要时重启目标程序"
             }
         });
-        println!("{}", serde_json::to_string(&envelope).unwrap_or_default());
+        // 提权子进程用 --result-file 回传：超时也必须写回那个文件，不能 println 到 stdout。
+        emit(&envelope, result_file.as_deref(), false);
         std::process::exit(5);
     });
-}
-
-fn settle_foreground(fg0: HWND, cmd: &str) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
-    if fg0.0.is_null() {
-        return false;
-    }
-    let fg = unsafe { GetForegroundWindow() };
-    if fg == fg0 {
-        return false;
-    }
-    // 只有两种情况还原：命令本身声明"可能引起前台变化"（launch），
-    // 或者当前前台正好是我们这次碰过的窗口。用户自己切走的不动。
-    let declared = commands::restore_any_foreground(cmd);
-    if !declared && !win::touched_windows().contains(&(fg.0 as usize)) {
-        return false;
-    }
-    unsafe {
-        let _ = SetForegroundWindow(fg0);
-    }
-    std::thread::sleep(Duration::from_millis(20));
-    unsafe { GetForegroundWindow() == fg0 }
 }
 
 fn emit(envelope: &Value, file: Option<&std::path::Path>, pretty: bool) {
@@ -179,7 +188,19 @@ fn ensure_admin() -> Result<()> {
         _ => Ok(()),
     }
 }
+/// 顶层入口：启动看门狗（唯一一处）。仅测试直接调用；生产入口走 run_ctx。
+#[cfg(test)]
 fn run(argv: &[String]) -> Result<(String, Value)> {
+    run_ctx(argv, None, true)
+}
+
+/// `run` 批量步骤复用同一进程：每步不再各起一个看门狗线程，
+/// 超时由顶层唯一的看门狗统一兜底，避免 N 个线程同时 exit / emit。
+fn run_ctx(
+    argv: &[String],
+    result_file: Option<&std::path::Path>,
+    with_watchdog: bool,
+) -> Result<(String, Value)> {
     let Some(cmd) = argv.first().map(|s| s.as_str()) else {
         return Err(DeskError::new("BAD_ARGS", "缺少子命令").with_suggestion("desk help"));
     };
@@ -198,8 +219,13 @@ fn run(argv: &[String]) -> Result<(String, Value)> {
         ensure_admin()?;
     }
     // 看门狗：UIA / PrintWindow 都是阻塞调用，目标挂死时整条命令会永远不返回。
-    // 单次执行，超时直接给出明确错误并退出，比挂住好。
-    start_watchdog(watchdog_budget(&args));
+    // 只在顶层起一次；run 批量步骤用 run_ctx(..., false) 复用它。
+    if with_watchdog {
+        start_watchdog(
+            watchdog_budget(&args),
+            result_file.map(std::path::PathBuf::from),
+        );
+    }
     // --observe：动作前后各看一眼目标窗口，把 changes-only diff 直接放进 data。
     // 观测不落盘、不返回 ref；省掉 agent 自己再 snap 一次整棵树。
     let obs = if args.has("--observe") {
@@ -241,13 +267,20 @@ fn run(argv: &[String]) -> Result<(String, Value)> {
                 let v = act::scroll_into_view(&uia, ref_id)?;
                 Ok((cmd.into(), v))
             }
-            "select" | "toggle" | "expand" | "collapse" => {
+            "realize" => {
                 let r = args.positionals();
                 let ref_id = r.first().ok_or_else(|| need("<@ref>"))?;
                 let uia = Uia::new()?;
+                Ok((cmd.into(), act::realize(&uia, ref_id)?))
+            }
+            "select" | "toggle" | "expand" | "collapse" => {
+                let r = args.positionals();
+                let ref_id = r.first().ok_or_else(|| need("<@ref>"))?;
+                let cfg = verify_config(&args)?;
+                let uia = Uia::new()?;
                 let v = match cmd {
-                    "select" => act::select(&uia, ref_id)?,
-                    "toggle" => act::toggle(&uia, ref_id)?,
+                    "select" => act::select(&uia, ref_id, cfg)?,
+                    "toggle" => act::toggle(&uia, ref_id, cfg)?,
                     "expand" => act::expand(&uia, ref_id, true)?,
                     _ => act::expand(&uia, ref_id, false)?,
                 };
@@ -349,6 +382,19 @@ fn need(what: &str) -> DeskError {
     DeskError::new("BAD_ARGS", format!("缺少参数：{what}")).with_suggestion("desk help")
 }
 
+/// 动作回读预算与回退策略：--verify-ms 默认 400ms，--fallback 默认关闭。
+/// Flips 默认不回退，避免"程序响应慢 → 误判没生效 → 补第二次点击 → 双翻转"。
+fn verify_config(args: &Args) -> Result<act::VerifyConfig> {
+    let ms = args
+        .int("--verify-ms")?
+        .unwrap_or(act::VerifyConfig::default().budget_ms as i64)
+        .clamp(1, 60_000) as u64;
+    Ok(act::VerifyConfig {
+        budget_ms: ms,
+        fallback: args.has("--fallback"),
+    })
+}
+
 pub fn state_dir() -> std::path::PathBuf {
     let base = std::env::var_os("USERPROFILE")
         .map(std::path::PathBuf::from)
@@ -432,10 +478,12 @@ fn find_cmd(args: &Args) -> Result<Value> {
             .as_ref()
             .map(|r| e.get("role").and_then(|v| v.as_str()) == Some(r.as_str()))
             .unwrap_or(true);
+        // 与 --name / windows --title 一致：名字子串匹配不区分 ASCII 大小写。
+        let needle = name_part.to_lowercase();
         let name_ok = e
             .get("name")
             .and_then(|v| v.as_str())
-            .map(|n| n.contains(&name_part))
+            .map(|n| n.to_lowercase().contains(&needle))
             .unwrap_or(false);
         role_ok && name_ok
     });
@@ -449,27 +497,15 @@ fn click_cmd(args: &Args) -> Result<(String, Value)> {
         Some(m) => Some(act::parse_mode(&m)?),
         None => None,
     };
+    let cfg = verify_config(args)?;
     let uia = Uia::new()?;
-    let mut out = act::click(&uia, ref_id, mode)?;
+    let mut out = act::click(&uia, ref_id, mode, cfg)?;
 
     if args.has("--verify") {
-        // 验证必须针对被点的那个窗口：优先 --window，其次 ref 所在快照的窗口。
-        let hwnd = match args.opt("--window") {
-            Some(id) => win::parse_window_id(&id)?,
-            None => {
-                let sid = ref_id
-                    .trim_start_matches('@')
-                    .split(':')
-                    .next()
-                    .unwrap_or("");
-                let snap = store::load(sid)?;
-                win::parse_window_id(&snap.window_id)?
-            }
-        };
         // 定向验证：直接用被点的那个 ref 重新解析，读几个状态属性即可，
-        // 不再整棵树重拍一遍（那会慢 300ms 还会挤掉快照）。
+        // 不再整棵树重拍一遍（那会慢 300ms 还会挤掉快照）。resolve 内部会按 ref
+        // 所属快照定位窗口，所以验证天然针对被点的那个窗口，不需要在这里另算 hwnd。
         std::thread::sleep(Duration::from_millis(120));
-        let _ = hwnd;
         out["verify"] = match act::resolve(&uia, ref_id) {
             Ok(again) => json!({
                 "still_present": true,
@@ -917,7 +953,8 @@ fn run_cmd(args: &Args) -> Result<Value> {
             }
         };
         let started = Instant::now();
-        match run(&argv) {
+        // 不要为每个 step 起看门狗：N 个线程会在超时时同时 exit/emit。
+        match run_ctx(&argv, None, false) {
             Ok((cmd, data)) => results.push(json!({
                 "i": i, "ok": true, "command": cmd,
                 "elapsed_ms": started.elapsed().as_millis() as u64,
@@ -933,6 +970,28 @@ fn run_cmd(args: &Args) -> Result<Value> {
     Ok(json!({"count": results.len(), "failed": failed, "results": results}))
 }
 
+/// 按 --pid / --exe 从窗口列表里挑一个可操作目标（纯函数，便于单测）。
+/// 只取可见、非本进程、非幽灵的窗口；多个命中时取第一个（windows 枚举顺序稳定）。
+fn matching_target_windows<'a>(
+    windows: &'a [win::WindowInfo],
+    pid: Option<u32>,
+    exe: Option<&str>,
+) -> Vec<&'a win::WindowInfo> {
+    let own = std::process::id();
+    windows
+        .iter()
+        .filter(|w| {
+            w.visible
+                && !w.class.eq_ignore_ascii_case("Ghost")
+                && w.exe.as_str() != "dwm.exe"
+                && w.pid != own
+                && w.hwnd != 0
+                && pid.is_none_or(|p| w.pid == p)
+                && exe.is_none_or(|e| w.exe.eq_ignore_ascii_case(e))
+        })
+        .collect()
+}
+
 fn target_window(args: &Args) -> Result<HWND> {
     if let Some(id) = args.opt("--window") {
         return win::parse_window_id(&id);
@@ -944,9 +1003,40 @@ fn target_window(args: &Args) -> Result<HWND> {
             return win::parse_window_id(&snap.window_id);
         }
     }
+    // 维度定位：--pid 与 --exe 可单独或组合使用。
+    let pid = args.int("--pid")?.map(|p| p as u32);
+    let exe = args.opt("--exe");
+    if pid.is_some() || exe.is_some() {
+        let windows = win::enum_windows();
+        let matches = matching_target_windows(&windows, pid, exe.as_deref());
+        if matches.len() > 1 {
+            return Err(DeskError::new(
+                "AMBIGUOUS_TARGET",
+                format!(
+                    "匹配到 {} 个窗口（pid={:?}, exe={:?}），请用 --window 或 --ref 明确指定",
+                    matches.len(),
+                    pid,
+                    exe.as_deref().unwrap_or("-")
+                ),
+            ));
+        }
+        if let Some(w) = matches.first() {
+            // 用稳定 id 走 parse_window_id，顺带登记 touched_windows（前台判定要用）。
+            return win::parse_window_id(&w.id);
+        }
+        return Err(DeskError::new(
+            "WINDOW_GONE",
+            format!(
+                "找不到匹配的窗口（pid={:?}, exe={:?}）",
+                pid,
+                exe.as_deref().unwrap_or("-")
+            ),
+        )
+        .with_suggestion("先 `desk windows --all` 确认 pid / exe"));
+    }
     Err(DeskError::new(
         "BAD_ARGS",
-        "这个命令必须明确指定目标窗口：加 --window <id> 或 --ref <@ref>",
+        "这个命令必须明确指定目标窗口：加 --window <id>、--ref <@ref>、--pid 或 --exe",
     )
     .with_suggestion("先 `desk windows` 拿 id，或 `desk snap` 拿 ref；工具不会默认操作前台窗口"))
 }
@@ -1002,11 +1092,14 @@ fn shot_cmd(args: &Args) -> Result<Value> {
 
 fn window_action(cmd: &str, args: &Args) -> Result<Value> {
     use windows::Win32::UI::WindowsAndMessaging::{
-        IsIconic, IsZoomed, SW_MAXIMIZE, SW_MINIMIZE, SW_SHOWNOACTIVATE, ShowWindow, WM_CLOSE,
+        IsIconic, IsWindow, IsZoomed, SW_MAXIMIZE, SW_MINIMIZE, SW_SHOWNOACTIVATE, ShowWindow,
+        WM_CLOSE,
     };
     let r = args.positionals();
     let id = r.first().ok_or_else(|| need("<窗口 id>"))?;
     let hwnd = win::parse_window_id(id)?;
+    // 窗口管理同样是跨进程消息，低完整性打高完整性会被 UIPI 丢弃：提前拒绝。
+    act::ensure_reachable(hwnd)?;
     match cmd {
         "minimize" => {
             unsafe {
@@ -1029,7 +1122,7 @@ fn window_action(cmd: &str, args: &Args) -> Result<Value> {
             Ok(json!({"id": id, "restored": !minimized, "minimized": minimized}))
         }
         _ => {
-            let ok = unsafe {
+            let close_sent = unsafe {
                 windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                     Some(hwnd),
                     WM_CLOSE,
@@ -1038,7 +1131,21 @@ fn window_action(cmd: &str, args: &Args) -> Result<Value> {
                 )
             }
             .is_ok();
-            Ok(json!({"id": id, "close_sent": ok}))
+            // WM_CLOSE 只是投递：目标可能忽略、弹确认框、或延迟销毁。短轮询 IsWindow
+            // 回读实际结果，避免"close_sent:true 但窗口还在"的假成功。
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let mut closed = false;
+            loop {
+                if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    closed = true;
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(json!({"id": id, "close_sent": close_sent, "closed": closed}))
         }
     }
 }
@@ -1056,6 +1163,7 @@ fn window_geometry(cmd: &str, args: &Args) -> Result<Value> {
         .and_then(|s| s.parse::<i32>().ok())
         .ok_or_else(|| need("<x> <y> 或 <w> <h>"))?;
     let hwnd = win::parse_window_id(id)?;
+    act::ensure_reachable(hwnd)?;
     let info = unsafe { win::describe(hwnd, true) }
         .ok_or_else(|| DeskError::new("WINDOW_GONE", "目标窗口已消失"))?;
     if info.minimized {

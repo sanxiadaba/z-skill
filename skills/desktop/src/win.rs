@@ -8,8 +8,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    GetExitCodeProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -403,6 +403,24 @@ pub fn client_to_screen(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
     (p.x, p.y)
 }
 
+/// 进程是否仍活着（锁文件陈旧判断用：持有者被挂起也算活着，不能误删它的锁）。
+pub fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        // STILL_ACTIVE = 259（Win32 常量，windows crate 未在该模块导出）。
+        const STILL_ACTIVE: u32 = 259;
+        let alive = GetExitCodeProcess(h, &mut code).is_ok() && code == STILL_ACTIVE;
+        let _ = CloseHandle(h);
+        alive
+    }
+}
+
 pub fn exe_name(pid: u32) -> String {
     if pid == 0 {
         return String::new();
@@ -525,8 +543,14 @@ pub fn integrity_label(pid: u32) -> String {
 
 /// 我们能不能把消息/输入投给这个进程：调用方完整性必须 >= 目标。
 pub fn can_reach(target_pid: u32) -> std::result::Result<(), (Option<u32>, Option<u32>)> {
-    let me = integrity_rid(std::process::id());
-    let them = integrity_rid(target_pid);
+    can_reach_rids(integrity_rid(std::process::id()), integrity_rid(target_pid))
+}
+
+/// UIPI 判定的纯函数部分（便于单测标定）。
+pub(crate) fn can_reach_rids(
+    me: Option<u32>,
+    them: Option<u32>,
+) -> std::result::Result<(), (Option<u32>, Option<u32>)> {
     match (me, them) {
         (Some(a), Some(b)) if a < b => Err((Some(a), Some(b))),
         // 读不到目标进程的令牌：多半是受保护进程（PPL）。动作一律拒绝，

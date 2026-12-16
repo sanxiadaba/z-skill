@@ -65,6 +65,11 @@ dshedge close <tab>
 | `pdf [path]` | `Page.printToPDF` |
 | `devtools [tab] [--open]` | Local DevTools frontend URL |
 
+`shot --full` captures the entire document height. Pages taller than 16384px are
+captured in viewport-sized scroll segments and stitched locally to a PNG; `fixed`
+and `sticky` elements are painted in every segment and may repeat in the output,
+so hide them (or use a viewport shot) when that matters.
+
 Screenshots without a path land in `~/.dsh/browser/screenshots/shot-<iso>.png`.
 `--format jpeg --quality 80` produces JPEG.
 
@@ -72,24 +77,38 @@ Screenshots without a path land in `~/.dsh/browser/screenshots/shot-<iso>.png`.
 
 | Command | Notes |
 | --- | --- |
-| `click <selector>` | Scrolls into view, checks coverage, dispatches real mouse events |
+| `click <selector\|eN>` | Auto-waits until actionable (visible, enabled, stable, hit-tested), then dispatches real mouse events; `--timeout ms` sets the wait |
 | `click --x 100 --y 200` | Raw coordinates |
-| `click --force <sel>` | `element.click()` fallback for covered elements |
+| `click --force <sel\|eN>` | JS `el.click()` fallback; still requires visibility, ignores coverage |
+| `click --allow-covered <sel\|eN>` | Coordinate click that ignores occluding overlays (still requires visibility and stability) |
 | `type <selector> <text>` | Focus + `Input.insertText`; `--clear`, `--submit`, `--delay ms` |
 | `press "<combo>"` | `Control+a`, `Shift+Tab`, `Enter`, `F5`, `PageDown`, … |
-| `hover <selector>` | Mouse move |
+| `hover <selector\|eN>` | Mouse move |
 | `scroll [--dy 600] [--dx 0] [--selector sel]` | Wheel event |
-| `wait <selector>` or `--fn "<expr>"` | Poll until truthy; `--timeout ms` |
+| `wait <selector\|eN>` or `--fn "<expr>"` | Poll until truthy; `--timeout ms` |
 | `upload <selector> <file...>` | `DOM.setFileInputFiles` |
+| `expect <selector\|eN> [--text s] [--value v] [--visible]` | Retrying assertion; `--timeout ms` |
+
+`click`, `type`, `hover` and `wait` accept a snapshot ref (`eN`) in place of a
+selector. `snapshot` prints `[uid=eN]` on actionable nodes; `snapshot eN` resolves
+a ref read-only. Refs are valid for one document generation — after any navigation
+they fail with `STALE_REF`.
 
 `click` returns `{element:{tag,id,cls,text,x,y,w,h,visible,covered}}` and
 `dialogPending:true` if a JavaScript dialog opened.
+
+`click`, `type`, `hover`, `scroll` and `expect` accept `--frame <id|url>` to act
+inside an iframe (including cross-origin frames) using that frame's execution
+context. `--session <id>` gives a CLI client its own remembered active tab; with
+one Edge process this is soft isolation (the real foreground tab is shared).
 
 ## Debugging
 
 | Command | Notes |
 | --- | --- |
 | `console [--clear] [--level error] [--filter s]` | Console, exceptions and `Log` entries |
+| `net` | Includes WebSocket frames, `dataReceived`, `timing`, `initiator` |
+| `trace start` / `trace stop` / `trace show [file]` | Local-only timeline JSON + HTML viewer |
 | `net [--clear] [--filter s] [--failed-only]` | Requests with status/type/size |
 | `body <requestId>` | `Network.getResponseBody` |
 | `cdp <Method> '<json>'` | Raw CDP on the current tab |
@@ -126,6 +145,14 @@ Dialog policy defaults to `dismiss` (a dialog never blocks the bridge). With
 commands fail until `dshedge dialog --accept|--dismiss` is run. `accept` auto-accepts
 every dialog.
 
+`beforeunload` has a separate policy: automation defaults to `auto-accept`
+(historical behaviour), but the daily/live profile defaults to `manual` so a
+navigation can never silently discard unsaved form input. A pending beforeunload
+dialog reports a `DATA LOSS` hint; use `dshedge live dialog --accept` only after
+confirming no unsaved input. Change it with
+`dshedge dialog-policy dismiss --beforeunload auto-accept|manual` (or query with
+`dshedge dialog-policy`).
+
 ## HTTP API
 
 All POST endpoints require `x-dsh-token` from `~/.dsh/browser/state.json`.
@@ -152,27 +179,30 @@ automation profile. The CLI adds this automatically for `dshedge live ...`.
 | `POST /frames` | `{tab?}` |
 | `POST /eval` | `{tab?, expression, awaitPromise?, timeout?, frame?}` |
 | `POST /screenshot` | `{tab?, file?, fullPage?, selector?, format?, quality?}` |
-| `POST /click` | `{tab?, selector?, x?, y?, button?, count?, force?}` |
-| `POST /type` | `{tab?, selector?, text, clear?, submit?, delay?}` |
+| `POST /click` | `{tab?, selector?, uid?, x?, y?, button?, count?, force?, allowCovered?, timeout?}` |
+| `POST /type` | `{tab?, selector?, uid?, text, clear?, submit?, delay?, allowCovered?, timeout?}` |
 | `POST /press` | `{tab?, keys}` |
-| `POST /hover` | `{tab?, selector?, x?, y?}` |
+| `POST /hover` | `{tab?, selector?, uid?, x?, y?, allowCovered?, timeout?}` |
 | `POST /scroll` | `{tab?, selector?, x?, y?, deltaX?, deltaY?}` |
-| `POST /wait` | `{tab?, selector?, fn?, timeout?}` |
+| `POST /wait` | `{tab?, selector?, uid?, fn?, timeout?}` |
 | `POST /html` | `{tab?, selector?, outer?}` |
 | `POST /text` | `{tab?, selector?}` |
-| `POST /snapshot` | `{tab?, maxNodes?}` |
+| `POST /snapshot` | `{tab?, maxNodes?}` or `{tab?, uid?}` (read-only ref resolution) |
 | `POST /console` | `{tab?, clear?, level?, filter?}` |
 | `POST /network` | `{tab?, clear?, filter?, failedOnly?}` |
 | `POST /network/body` | `{tab?, requestId}` |
 | `POST /cookies` | `{tab?, action:"get|set|clear", cookie?, urls?, force?}` |
 | `POST /storage` | `{tab?, area?, action:"get|set|remove|clear", key?, value?}` |
-| `POST /upload` | `{tab?, selector, files:[]}` |
+| `POST /upload` | `{tab?, selector, files:[], frame?}` |
 | `POST /pdf` | `{tab?, file?, landscape?}` |
 | `POST /dialog` | `{tab?, accept?, promptText?, policy?}` |
-| `POST /dialog/policy` | `{tab?, policy}` |
+| `POST /dialog/policy` | `{tab?, policy?, beforeunloadPolicy?}` (omit both to query) |
 | `POST /emulate` | `{tab?, offline?, latency?, downloadKbps?, uploadKbps?, width?, height?, mobile?, userAgent?, reset?}` |
 | `POST /devtools` | `{tab?}` |
 | `POST /downloads` | `{}` or `{live:true}` — live is `managed:false` and leaves daily downloads alone |
+| `POST /expect` | `{tab?, selector?, uid?, text?, value?, visible?, timeout?, frame?}` |
+| `POST /trace/start` / `/trace/stop` | `{}` — local CDP tracing + action log |
+| `POST /trace/show` | `{file?}` — without a file, lists local traces |
 | `POST /cdp` | `{tab?: "browser"|id, method, params, sessionId?}` |
 | `POST /shutdown` | `{closeEdge?}` |
 
@@ -183,6 +213,10 @@ automation profile. The CLI adds this automatically for `dshedge live ...`.
 - `text=Foo` — exact `innerText` match, then shortest containing element
 - `xpath=//...` — `document.evaluate`
 - `a >>> b` — `a.querySelector`, then `shadowRoot.querySelector("b")`
+- `role=button` — ARIA role (`role=` attribute plus common implicit roles)
+- `label=Name` — `aria-label`, associated `<label>` text, or `title`
+- `placeholder=Name` — `placeholder` attribute
+- `testid=id` — `data-testid` or `data-test` attribute
 - anything else — `document.querySelector`
 
 Coordinates are CSS pixels relative to the viewport. `elementFromPoint` runs in the

@@ -11,6 +11,7 @@
 
 use crate::error::{DeskError, Result};
 use crate::uia::Node;
+use crate::win::Rect;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -31,6 +32,20 @@ pub struct SnapshotFile {
     pub limit: usize,
     #[serde(default = "default_depth")]
     pub depth: usize,
+    /// 快照时的窗口矩形。快路径校验元素矩形前用它把快照矩形按窗口位移平移，
+    /// 区分"窗口整体移动"和"窗口内元素换位"。旧快照没有该字段，按空矩形处理
+    /// （退化为绝对坐标比较，不改变既有行为）。
+    #[serde(default = "default_window_rect")]
+    pub window_rect: Rect,
+}
+
+fn default_window_rect() -> Rect {
+    Rect {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+    }
 }
 
 fn default_limit() -> usize {
@@ -97,10 +112,75 @@ pub fn new_id() -> String {
     format!("s{}{}{:x}", s.chars().rev().collect::<String>(), tail, seq)
 }
 
-pub fn save(snap: &SnapshotFile) -> Result<PathBuf> {
+/// 跨进程互斥：多个 agent / desk 进程可能同时 snap。用 create_new 抢一个锁文件，
+/// 超时或残留锁（>30s）就清理重试，保证同一时刻只有一个进程在做 save+prune。
+pub(crate) struct StoreLock(std::path::PathBuf);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub fn acquire_store_lock_for_test() -> StoreLock {
+    acquire_store_lock().expect("测试环境应能获取快照锁")
+}
+
+fn acquire_store_lock() -> Result<StoreLock> {
     let dir = snapshots_dir();
     std::fs::create_dir_all(&dir)
         .map_err(|e| DeskError::new("STORE_FAILED", format!("创建快照目录失败：{e}")))?;
+    let path = dir.join(".store.lock");
+    for _ in 0..50 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                // 锁文件写持有者 PID：陈旧判断看进程是否真死了，而不是只看年龄
+                // （持有者被挂起 30s 仍活着，不能误删它的锁导致双持有者）。
+                use std::io::Write;
+                let _ = f.write_all(std::process::id().to_string().as_bytes());
+                let _ = f.flush();
+                return Ok(StoreLock(path));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let owner = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok());
+                let owner_dead = owner
+                    .map(|pid| !crate::win::process_alive(pid))
+                    .unwrap_or(false);
+                let old = std::fs::metadata(&path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|d| d > std::time::Duration::from_secs(30));
+                // 只有"持有进程已死"或"PID 读不出且锁很旧"才算陈旧可清。
+                if owner_dead || (owner.is_none() && old) {
+                    let _ = std::fs::remove_file(&path);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => {
+                return Err(DeskError::new(
+                    "STORE_FAILED",
+                    format!("获取快照锁失败：{e}"),
+                ));
+            }
+        }
+    }
+    Err(DeskError::new(
+        "STORE_FAILED",
+        "快照目录被其它进程占用超过 1 秒，请稍后重试",
+    ))
+}
+
+pub fn save(snap: &SnapshotFile) -> Result<PathBuf> {
+    let dir = snapshots_dir();
+    let _lock = acquire_store_lock()?;
     let path = dir.join(format!("{}.json", snap.id));
     let text = serde_json::to_string(snap)
         .map_err(|e| DeskError::new("STORE_FAILED", format!("序列化快照失败：{e}")))?;

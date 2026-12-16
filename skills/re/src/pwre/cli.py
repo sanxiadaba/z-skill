@@ -9,9 +9,10 @@ import sys
 import time
 from pathlib import Path
 
-from . import __version__, apk, armvec, blob, chip, decompile, diff, disasm, engines, firmware, fwmap, gate, mem, native, patch, peres, proto, repack, scan, serialport, unpack
+from . import __version__, apk, armvec, blob, chip, decompile, diff, disasm, emu, engines, firmware, fwmap, gate, hexfile, mem, native, patch, peres, proto, repack, scan, serialport, unpack
 from .detect import FileInfo, entropy, packer_name, packed_reasons, sniff
 from .errors import ReError
+from .fread import read_limited
 from .out import emit, human_size, warn
 from .scan import interesting, scan_file
 
@@ -120,11 +121,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-utf16", action="store_true", help="不扫 UTF-16")
     p.set_defaults(func=cmd_strings)
 
-    p = sub.add_parser("hex", help="Intel HEX / S-record：段表、校验、转 BIN")
+    p = sub.add_parser("hex", help="Intel HEX / S-record：段表、校验、转 BIN / IHEX")
     p.add_argument("path")
     p.add_argument("--base", type=_number, default=None, help="裸 BIN 的加载地址，如 0x08000000")
-    p.add_argument("--to", choices=["bin"], default=None, help="转换目标格式")
-    p.add_argument("--out", default=None, help="输出文件（--to bin 时必需）")
+    p.add_argument("--to", choices=["bin", "ihex"], default=None, help="转换目标格式")
+    p.add_argument("--out", default=None, help="输出文件（--to bin/ihex 时必需）")
     p.add_argument("--fill", type=_byte, default=0xFF, help="空洞填充字节（默认 0xFF，0x00–0xFF）")
     p.add_argument("--force", action="store_true", help="--out 已存在也覆盖")
     p.set_defaults(func=cmd_hex)
@@ -191,7 +192,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sym", default=None, help="函数名")
     p.add_argument("--base", type=_number, default=None, help="裸 BIN 的加载地址")
     p.add_argument("--timeout", type=int, default=300, help="Ghidra 超时秒数（默认 300）")
+    p.add_argument("--no-cache", action="store_true", help="不走反编译缓存，强制重新分析")
     p.set_defaults(func=cmd_decompile)
+
+    p = sub.add_parser("emu", help="模拟执行一段代码，回答函数返回什么（Unicorn，可选）")
+    p.add_argument("path")
+    p.add_argument("--at", type=_number, default=0, help="代码起点（文件内偏移，默认 0）")
+    p.add_argument("--steps", type=int, default=10, help="最多执行几条指令（默认 10）")
+    p.add_argument("--arch", choices=["x86", "x64", "arm", "arm64"], default="x64", help="架构（默认 x64）")
+    p.add_argument("--base", type=_number, default=0x1000, help="代码映射基址（默认 0x1000）")
+    p.add_argument("--timeout", type=int, default=0, help="模拟超时毫秒（0 不限）")
+    p.set_defaults(func=cmd_emu)
 
     p = sub.add_parser("mem", help="运行时内存：列进程、列模块、按地址 dump")
     p.add_argument("--list", action="store_true", help="列进程")
@@ -223,6 +234,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("proto", help="报文：按帧切分，找恒定位与变化位")
     p.add_argument("path")
     p.add_argument("--frame", type=int, default=None, help="帧长（字节）")
+    p.add_argument("--magic", default=None, help="同步字（十六进制，如 aa55）；显式开启变长分帧")
+    p.add_argument("--len-offset", type=int, default=0, help="长度字段在帧头内的偏移（配 --varlen）")
+    p.add_argument("--len-size", type=int, default=1, help="长度字段字节数（配 --varlen）")
+    p.add_argument("--varlen", action="store_true", help="按长度字段分帧（需配 --frame 作帧头长度）")
+    p.add_argument("--byteorder", choices=["little", "big"], default="little", help="长度字段字节序")
     p.add_argument("--max", type=int, default=8, help="最多打印几帧（默认 8）")
     p.set_defaults(func=cmd_proto)
 
@@ -246,6 +262,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("path")
     p.add_argument("-o", "--out", default=None, help="输出目录（默认 <文件名>.unpacked）")
     p.add_argument("--force", action="store_true", help="目标目录非空也照剥")
+    p.add_argument("--recursive", action="store_true", help="递归提取固件内嵌文件系统（可选 binwalk/unblob）")
     p.set_defaults(func=cmd_unpack)
 
     p = sub.add_parser("apk", help="APK 结构：包名、版本、框架、壳、原生库、SDK 线索；可反编译")
@@ -651,10 +668,24 @@ def cmd_diff(args):
 
 def cmd_decompile(args):
     path = Path(args.path)
-    result = decompile.decompile(path, args.at, args.sym, args.base, timeout=args.timeout)
+    result = decompile.decompile(path, args.at, args.sym, args.base,
+                                 timeout=args.timeout, use_cache=not getattr(args, "no_cache", False))
     lines = [f"函数     {result['name']} @ {result['entry']}", "", result["c"]]
     result["name_source"] = "确认" if getattr(args, "sym", None) else _name_source(result.get("name"), "ghidra")
     emit(args, lines, {"path": str(path), **result})
+    return 0
+
+
+def cmd_emu(args):
+    path = Path(args.path)
+    result = emu.emulate(path, args.at, args.steps, args.arch, args.base, args.timeout)
+    regs = result["registers"]
+    lines = [
+        f"模拟     {path.name}  {args.arch} @ {args.at:#x}，{args.steps} 步",
+        "寄存器  " + "  ".join(f"{k}={v:#x}" for k, v in regs.items()),
+        f"返回     {result['return_value']:#x}" if result["return_value"] is not None else "返回     无",
+    ]
+    emit(args, lines, result)
     return 0
 
 
@@ -713,31 +744,47 @@ def cmd_proto(args):
             hint="proto 只吃裸帧（不认格式的二进制）；认格式用 re id，容器/安装包用 re unpack",
             code=2,
         )
-    data = path.read_bytes()
-    if not args.frame or args.frame < 1:
-        raise ReError("要给正的 --frame（帧长）", hint="先 re hex / re id 看清楚结构；按帧切开才能看字段")
-    frames = proto.split(data, args.frame)
+    # proto 必须全字节分块读入：截掉尾部会漏帧、静默给错字段统计
+    data = read_limited(path)
+    mode = "fixed"
+    frames = []
+    if getattr(args, "magic", None):
+        try:
+            magic = bytes.fromhex(args.magic.replace(" ", ""))
+        except ValueError:
+            raise ReError(f"--magic 不是合法十六进制：{args.magic}", hint="例如 --magic aa55")
+        frames = proto.split_by_magic(data, magic)
+        mode = f"magic:{magic.hex()}"
+    elif getattr(args, "varlen", False):
+        if not args.frame or args.frame < 1:
+            raise ReError("--varlen 要配正的 --frame（帧头长度）", hint="例如 --frame 4 --len-offset 0 --len-size 2")
+        frames = proto.split_varlen(data, args.frame, args.len_offset,
+                                    args.len_size, args.byteorder)
+        mode = f"varlen:header={args.frame},len@{args.len_offset}:{args.len_size}:{args.byteorder}"
+    else:
+        if not args.frame or args.frame < 1:
+            raise ReError("要给正的 --frame（帧长）", hint="先 re hex / re id 看清楚结构；按帧切开才能看字段；变长用 --magic/--varlen")
+        frames = proto.split(data, args.frame)
     if not frames:
-        raise ReError(f"文件只有 {len(data)} 字节，切不出 {args.frame} 字节的帧")
+        raise ReError(f"文件只有 {len(data)} 字节，按 {mode} 切不出帧")
     stats = proto.analyze(frames)
     const = proto.ranges(stats, True)
     varying = proto.ranges(stats, False)
     lines = [
         f"文件     {path.name}  {len(data):,} 字节",
-        f"帧       {len(frames)} 帧 × {args.frame} 字节",
+        f"模式     {mode}",
+        f"帧       {len(frames)} 帧" + (f" × {args.frame} 字节" if mode == "fixed" else ""),
         "恒定     " + "，".join(f"[{start:#x},{end:#x})" for start, end in const) if const else "恒定     无",
     ]
     if const:
-        head = "".join(f"{byte:02x} " for byte in data[: min(len(data), args.frame)])
+        head = "".join(f"{byte:02x} " for byte in frames[0][: min(len(frames[0]), 32)])
         lines.append(f"首帧     {head.strip()}")
     lines.append("变化     " + "，".join(f"[{start:#x},{end:#x})" for start, end in varying) if varying else "变化     无")
-    rest = len(data) % args.frame
-    if rest:
-        lines.append(f"尾部     {rest} 字节不足一帧，已忽略（换 --frame，或协议带同步字）")
     for frame in frames[: args.max]:
         lines.append("帧 " + frame.hex(" "))
     emit(args, lines, {
         "frames": len(frames),
+        "mode": mode,
         "frame_len": args.frame,
         "constant": const,
         "varying": varying,
@@ -785,6 +832,15 @@ def cmd_fwmap(args):
 def cmd_unpack(args):
     path = Path(args.path)
     dest = Path(args.out) if args.out else path.with_name(path.name + ".unpacked")
+    if getattr(args, "recursive", False):
+        items = unpack.extract_recursive(path, dest)
+        files = [item for item in items if "path" in item]
+        lines = [f"格式     recursive", f"输出     {dest}", f"条目     {len(files)} 个"]
+        for item in files[:20]:
+            rel = Path(item["path"]).relative_to(dest).as_posix()
+            lines.append(f"  {rel:<50} {item['size']:>10,}")
+        emit(args, lines, {"format": "recursive", "dest": str(dest), "files": files})
+        return 0
     items, kind = unpack.unpack(path, dest, force=args.force)
     files = [item for item in items if "path" in item]
     total = sum(item["size"] for item in files)
@@ -1006,6 +1062,26 @@ def cmd_hex(args):
         target.write_bytes(flat)
         lines.append(f"输出     {args.out}（{len(flat):,} 字节，基址 {base:#010x}，填充 {args.fill:#04x}）")
         payload["out"] = {"path": args.out, "base": base, "size": len(flat)}
+    elif args.to == "ihex":
+        if not args.out:
+            raise ReError("--to ihex 要配 --out", hint="例如 --to ihex --out firmware.hex")
+        if image.errors:
+            raise ReError(
+                f"映像有 {len(image.errors)} 处错误，拒绝转 IHEX（先 re hex 看清楚）",
+                hint="先用 re hex 看错误行；确认只是校验和错可以修好文件再转",
+            )
+        if not image.total:
+            raise ReError("映像里没有数据，转 IHEX 没有意义")
+        target = Path(args.out)
+        if not target.parent.is_dir():
+            raise ReError(f"输出目录不存在：{target.parent}", hint="先建目录，或换个 --out")
+        if target.exists() and not args.force:
+            raise ReError(f"目标已存在：{target}", hint="换个文件名，或加 --force 覆盖")
+        base, _ = image.span
+        text = hexfile.write_ihex(image)
+        target.write_text(text, encoding="utf-8")
+        lines.append(f"输出     {args.out}（{len(text):,} 字符，基址 {base:#010x}）")
+        payload["out"] = {"path": args.out, "base": base, "size": len(text)}
     emit(args, lines, payload)
     return 0 if not image.errors else 1
 
@@ -1069,7 +1145,8 @@ def cmd_inject(args):
     from . import peinject
 
     path = Path(args.path)
-    data = path.read_bytes()
+    # 注入是 patch 类操作，必须整份 PE 内存镜像（豁免截断）；仍走有界读入防 OOM
+    data = read_limited(path)
     patched, report = peinject.inject(data, args.dll, args.export)
     check = peinject.verify(patched)
     lines = [
@@ -1136,7 +1213,8 @@ def cmd_inject(args):
 
 def cmd_res(args):
     path = Path(args.path)
-    data = path.read_bytes()
+    # PE 资源树解析要整份文件（豁免截断）；有界读入只挡 OOM，不改解析语义
+    data = read_limited(path)
     if args.extract:
         payload = peres.extract_resource(data, args.extract, args.name, args.lang)
         head = payload[:16].hex(" ")
@@ -1179,13 +1257,14 @@ def cmd_res(args):
         for item in carved[:10]:
             lines.append(f"  0x{item['offset']:08x}  {item['size']:,} 字节  machine 0x{item.get('machine', 0):04x}")
     emit(args, lines, {"count": len(rows), "overview": overview,
-                       "resources": rows, "carved": peres.carve_embedded_pe(data) if args.carve else []})
+                       "resources": rows, "carved": carved if args.carve else []})
     return 0
 
 
 def cmd_blob(args):
     path = Path(args.path)
-    data = path.read_bytes()
+    # 熵剖面 / 分组探测要全字节（豁免截断）；有界读入只挡 OOM
+    data = read_limited(path)
     result = blob.triage(data, path=path)
     profile = result["entropy"]
     probe = result["block_cipher"]
@@ -1227,6 +1306,7 @@ def _entry_checks() -> tuple[list[str], dict]:
     lines, payload = [], {}
 
     script = root / "re.cmd"
+    # 自己的 re.cmd，固定路径、几十字节，不是用户可控输入——豁免流式改造
     raw = script.read_bytes() if script.is_file() else b""
     cr, lf = raw.count(b"\r"), raw.count(b"\n")
     # cmd.exe 逐行解析；只剩 LF 时整行被当成一条命令（`'t' 不是内部命令`）

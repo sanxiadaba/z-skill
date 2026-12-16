@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import tempfile
+import hashlib
 from pathlib import Path
 
 from . import engines, firmware
@@ -17,6 +18,57 @@ from .errors import ReError
 
 SCRIPT_DIR = Path(__file__).parent / "ghidra_scripts"
 DEFAULT_TIMEOUT = 300
+CACHE_MAX_ENTRIES = 256  # 每个 sha256 目录最多留多少个函数缓存
+
+
+# ---------------------------------------------------------------- 反编译缓存
+
+
+def _sha256(path: Path) -> str:
+    """按内容算 sha256（分块读，大文件不整读）。"""
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _cache_root() -> Path:
+    return engines.data_dir() / "cache"
+
+
+def _cache_path(sha: str, key: str) -> Path:
+    """key 是地址十六进制或 sym:<名字>；清洗后做文件名。"""
+    safe = re.sub(r"[^0-9A-Za-z_.:-]", "_", key)
+    return _cache_root() / sha / (safe + ".c")
+
+
+def _cache_read(sha: str, key: str) -> dict | None:
+    path = _cache_path(sha, key)
+    if not path.is_file():
+        return None
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        if not lines or not lines[0].startswith("__RE__ "):
+            return None
+        _, name, entry = lines[0].split(" ", 2)
+        return {"name": name, "entry": entry.strip(), "c": "\n".join(lines[1:]).strip()}
+    except (OSError, ValueError):
+        return None
+
+
+def _cache_write(sha: str, key: str, result: dict) -> None:
+    path = _cache_path(sha, key)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        body = f"__RE__ {result['name']} {result['entry']}\n{result['c']}\n"
+        path.write_text(body, encoding="utf-8")
+        # 超出上限时按 mtime 淘汰最旧的（sha256 天然隔离不同版本）
+        entries = sorted(path.parent.glob("*.c"), key=lambda p: p.stat().st_mtime)
+        for old in entries[:-CACHE_MAX_ENTRIES]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        pass  # 缓存写不进去不影响反编译本体
 
 
 def _require_jdk(java: str) -> None:
@@ -172,20 +224,28 @@ def _parse_all_marker(text: str) -> dict:
 
 
 def decompile(path: Path, at: int | None, sym: str | None, base: int | None,
-              timeout: int = DEFAULT_TIMEOUT) -> dict:
+              timeout: int = DEFAULT_TIMEOUT, use_cache: bool = True) -> dict:
     exe = engines.require("ghidra")
     java = engines.require("java")
     _require_jdk(java)
     env = dict(os.environ)
     env["JAVA_HOME"] = str(Path(java).parent.parent)
 
+    arg = f"0x{at:08x}" if at is not None else (f"sym:{sym}" if sym else "")
+    if not arg:
+        raise ReError("要给 --at 或 --sym", hint="先用 re fw / re funcs 找地址")
+
+    sha = _sha256(path)
+    if use_cache:
+        cached = _cache_read(sha, arg)
+        if cached is not None:
+            cached["note"] = "cache:命中（同一文件+函数；加 --no-cache 强制重算）"
+            return cached
+
     project_root = Path(tempfile.mkdtemp(prefix="re-proj-", dir=str(engines.data_dir())))
     work = _stage_dir()
     try:
         target, loader = _prepare(path, base, work)
-        arg = f"0x{at:08x}" if at is not None else (f"sym:{sym}" if sym else "")
-        if not arg:
-            raise ReError("要给 --at 或 --sym", hint="先用 re fw / re funcs 找地址")
         out_file = project_root / "decompiled.c"
         command = [
             exe,
@@ -211,7 +271,11 @@ def decompile(path: Path, at: int | None, sym: str | None, base: int | None,
             raise ReError("Ghidra 没给出结果", hint=tail[:400] or "确认引擎与 JDK 都在（re doctor）")
         lines = out_file.read_text(encoding="utf-8").splitlines()
         _, name, entry = lines[0].split(" ", 2)
-        return {"name": name, "entry": entry.strip(), "c": "\n".join(lines[1:]).strip()}
+        result = {"name": name, "entry": entry.strip(), "c": "\n".join(lines[1:]).strip()}
+        if use_cache:
+            _cache_write(sha, arg, result)
+            result["note"] = "cache:已写入（下次同文件同地址直接命中）"
+        return result
     finally:
         shutil.rmtree(work, ignore_errors=True)
         shutil.rmtree(project_root, ignore_errors=True)

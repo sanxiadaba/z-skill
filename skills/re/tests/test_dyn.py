@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 from pwre import dyn
 from pwre.errors import ReError
-EXPECTED = ["emulator_bypass.js", "root_bypass.js", "rpc_template.js", "ssl_unpinning.js", "trace_methods.js"]
+EXPECTED = ["emulator_bypass.js", "inline_hook.js", "root_bypass.js", "rpc_template.js", "ssl_unpinning.js", "stalker_coverage.js", "trace_methods.js"]
 def test_scripts_resolve_and_server_path(tmp_path, monkeypatch):
     monkeypatch.setenv("DSH_RE_DATA", str(tmp_path))
     assert [p.name for p in dyn.scripts()] == EXPECTED

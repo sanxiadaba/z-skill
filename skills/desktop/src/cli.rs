@@ -131,6 +131,7 @@ pub const VALUE_FLAGS: &[&str] = &[
     "--seconds",
     "--pid",
     "--interval-ms",
+    "--verify-ms",
 ];
 
 /// 纯开关。
@@ -140,7 +141,9 @@ pub const BOOL_FLAGS: &[&str] = &[
     "--observe",
     "--raw",
     "--verify",
+    "--fallback",
     "--screen",
+    "--uia",
     "--json",
     "--help",
 ];
@@ -208,7 +211,7 @@ pub const HELP_MAIN: &str = r#"desk — Windows 桌面控制（观察 / 语义�
 
 动作（全部在后台完成）
    --observe 可加在任意动作上：动作前后各看一眼，data.observation 返回 changes-only 变化摘要
-  click    <@ref> [--mode semantic|bg] [--verify]
+  click    <@ref> [--mode semantic|bg] [--verify] [--verify-ms N] [--fallback]
   rclick   <@ref>                        右键
   dclick   <@ref>                        双击
   select   <@ref>                        选中（页签、列表项、单选）
@@ -216,11 +219,12 @@ pub const HELP_MAIN: &str = r#"desk — Windows 桌面控制（观察 / 语义�
   set      <@ref> <值>                   直接写值（ValuePattern）
   expand   <@ref> / collapse <@ref>      展开 / 折叠（菜单、树节点、下拉框）
   scrollitem <@ref>   (别名 scrollinto)   把滚出视口的元素滚回可见区
+   realize   <@ref>                        把虚拟化列表项实体化（配合 scrollitem）
   scroll   <@ref> <增量>                 或 --window <id> --xy X,Y
   wheel    --window <id> [--delta -120] [--xy X,Y]
   drag     "x1,y1" "x2,y2" [--window <id>]
   key      <组合键> [--window <id>|--ref <@ref>]
-  type     <文本> [--window <id>|--ref <@ref>] [--method auto|value|keys|paste]
+  type     <文本> [--window <id>|--ref <@ref>] [--method auto|value|keys|paste]   （也可用 --pid N / --exe 进程名定位目标）
 
 窗口
   launch   <exe 或路径> [--dir 目录]
@@ -248,7 +252,7 @@ pub fn help_for(cmd: &str) -> &'static str {
             "desk windows [--all] [--pid N] [--title SUBSTR]\n列出顶层窗口。默认只列可见、非工具窗口、标题非空、且不是本进程的窗口（旧行为）。\n--all 连隐藏/工具窗口一起列（含 DWM 幽灵窗口）；--pid 按进程过滤；--title 按标题子串过滤（不区分 ASCII 大小写）。\n输出 data = {\"count\":N,\"windows\":[{hwnd,title,class,visible,minimized,hung,pid,tid,exe,owner_hwnd,exstyle,rect{x,y,w,h},topmost,ghost,...}]}。"
         }
         "watch" => {
-            "desk watch --seconds N [--interval-ms 200] [--pid N] [--title SUBSTR] [--all]\n在 N 秒内按间隔采样窗口集合，只返回变化事件。\n事件 kind：add/remove/title/shown/hidden/hung/respond；t_ms 是相对开始采样的毫秒。\ndata = {\"seconds\":N,\"interval_ms\":200,\"samples\":N,\"events\":[...],\"final\":[窗口快照]}。"
+            "desk watch --seconds N [--interval-ms 200] [--pid N] [--title SUBSTR] [--all]\n在 N 秒内按间隔采样窗口集合，只返回变化事件。\n事件 kind：add/remove/title/shown/hidden/hung/respond；t_ms 是相对开始采样的毫秒。\ndata = {\"seconds\":N,\"interval_ms\":200,\"samples\":N,\"events\":[...],\"final\":[窗口快照]}。\n--uia（需 --window）：改为订阅该窗口子树的 UIA 结构变化事件，不轮询；data.source=\"uia-events\"，\nt_ms 同样相对开始采样。捕获的是结构变化（控件增删/重排），不是文本输入。"
         }
         "state" => {
             "desk state [--pid N | --window <id>]\n按进程汇总窗口健康：responding（WM_NULL 往返）、threads、windows_total/visible/hidden/hung，\n每个窗口带 foreground/hung/ghost/owner。--window 会额外返回该窗口的 data.window。\n不给目标时返回所有拥有顶层窗口的进程。"
@@ -260,10 +264,10 @@ pub fn help_for(cmd: &str) -> &'static str {
             "desk shot --window <id> [--out 路径] [--max-edge N] | --screen\n截图 PNG。窗口客户区 1:1（默认），被遮挡也能拍；--max-edge N 把长边缩到 N（返回 scale 供坐标映射回原图）。"
         }
         "click" => {
-            "desk click <@ref> [--mode semantic|bg] [--verify]\nsemantic=UIA 模式；bg=投递窗口消息。两条路都不会移动光标、不会改变前台。\n--verify 会在动作后重新读一次界面并回报元素状态。\n--observe 会在动作前后各看一眼目标窗口，回报 appeared/disappeared/value_changed/state_changed（changes-only）。"
+            "desk click <@ref> [--mode semantic|bg] [--verify] [--verify-ms N] [--fallback]\nsemantic=UIA 模式；bg=投递窗口消息。两条路都不会移动光标、不会改变前台。\n--verify 会在动作后重新读一次界面并回报元素状态。\n--verify-ms N 回读等待预算（默认 400ms）；--fallback 允许勾选类元素回读未变时补一次后台点击（默认不补，避免双翻转）。\n--observe 会在动作前后各看一眼目标窗口，回报 appeared/disappeared/value_changed/state_changed（changes-only）。"
         }
         "type" => {
-            "desk type <文本> [--window <id>|--ref <@ref>] [--method auto|value|keys|paste]\nauto/keys=逐字 WM_CHAR（ASCII 和中文都行，绕过输入法）；value=UIA ValuePattern 直接写值；paste=剪贴板+粘贴。"
+            "desk type <文本> [--window <id>|--ref <@ref>] [--method auto|value|keys|paste]   （也可用 --pid N / --exe 进程名定位目标）\nauto/keys=逐字 WM_CHAR（ASCII 和中文都行，绕过输入法）；value=UIA ValuePattern 直接写值；paste=剪贴板+粘贴。"
         }
         "key" => {
             "desk key <组合键> [--window <id>|--ref <@ref>]\n组合键写法：ctrl+s、alt+F4、shift+tab、enter、f5。发给目标窗口里有焦点的子控件，不抢前台。"

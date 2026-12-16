@@ -6,7 +6,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { EventEmitter } from 'node:events';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -22,11 +21,8 @@ const SHOTS_DIR = path.join(DATA_DIR, 'screenshots');
 const DOWNLOADS_DIR = path.join(DATA_DIR, 'downloads');
 const LOG_DIR = path.join(DATA_DIR, 'logs');
 const LOG_FILE = path.join(LOG_DIR, 'bridge.log');
+const TRACES_DIR = path.join(DATA_DIR, 'traces');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
-const EXT_DIR = path.join(DATA_DIR, 'extension');
-const EXT_TOKEN_FILE = path.join(DATA_DIR, 'extension-token');
-const EXT_PEM = path.join(DATA_DIR, 'extension.pem');
-const EXT_CRX = path.join(DATA_DIR, 'extension.crx');
 const LIVE_CDP_PORT = Number(process.env.DSH_EDGE_LIVE_CDP_PORT || 9449);
 
 const BRIDGE_PORT = Number(process.env.DSH_EDGE_BRIDGE_PORT || 9333);
@@ -37,32 +33,10 @@ const stateToken = crypto.randomBytes(24).toString('hex');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-for (const dir of [DATA_DIR, PROFILE_DIR, SHOTS_DIR, DOWNLOADS_DIR, LOG_DIR, EXT_DIR]) {
+for (const dir of [DATA_DIR, PROFILE_DIR, SHOTS_DIR, DOWNLOADS_DIR, LOG_DIR, TRACES_DIR]) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
-let EXT_TOKEN = '';
-try {
-  EXT_TOKEN = fs.readFileSync(EXT_TOKEN_FILE, 'utf8').trim();
-} catch {
-  /* create below */
-}
-if (!EXT_TOKEN) {
-  EXT_TOKEN = crypto.randomBytes(24).toString('hex');
-  fs.writeFileSync(EXT_TOKEN_FILE, EXT_TOKEN);
-}
-
-let EXT_ID = '';
-try {
-  const key = crypto.createPublicKey(fs.readFileSync(EXT_PEM));
-  const der = key.export({ type: 'spki', format: 'der' });
-  const hash = crypto.createHash('sha256').update(der).digest();
-  for (const byte of hash.subarray(0, 16)) {
-    EXT_ID += String.fromCharCode(97 + (byte >> 4)) + String.fromCharCode(97 + (byte & 15));
-  }
-} catch {
-  /* no packed CRX yet */
-}
 try {
   if (fs.existsSync(LOG_FILE) && fs.statSync(LOG_FILE).size > 5 * 1024 * 1024) {
     fs.renameSync(LOG_FILE, `${LOG_FILE}.1`);
@@ -88,15 +62,22 @@ function log(...args) {
 }
 
 async function fetchJson(url, timeout = 3000) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeout);
-  try {
-    const res = await fetch(url, { signal: ctrl.signal });
-    if (!res.ok) throw new Error(`${url} -> HTTP ${res.status}`);
-    return await res.json();
-  } finally {
-    clearTimeout(timer);
+  let last;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeout);
+    try {
+      const res = await fetch(url, { signal: ctrl.signal });
+      if (!res.ok) throw new Error(`${url} -> HTTP ${res.status}`);
+      return await res.json();
+    } catch (err) {
+      last = err;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (attempt === 0) await sleep(300);
   }
+  throw last;
 }
 
 function findEdge() {
@@ -180,7 +161,6 @@ async function ensureEdge({
   cdpPort = CDP_PORT,
   restore = false,
   killOthers = false,
-  withExtension = true,
 } = {}) {
   const existing = await cdpVersion(cdpPort);
   if (existing) return existing;
@@ -206,9 +186,6 @@ async function ensureEdge({
     '--disable-features=msEdgeFirstRunExperience,CalculateNativeWinOcclusion,msEdgeSleepingTabs,msEdgeTabPreloading',
     '--start-maximized',
     '--window-size=1600,1000',
-    ...(withExtension && process.env.DSH_EDGE_EXTENSION === '1' && fs.existsSync(path.join(EXT_DIR, 'manifest.json'))
-      ? [`--disable-extensions-except=${EXT_DIR}`, `--load-extension=${EXT_DIR}`]
-      : []),
     ...(restore ? ['--restore-last-session'] : []),
     ...(headless ? ['--headless=new', '--hide-scrollbars'] : []),
     url || 'about:blank',
@@ -248,7 +225,6 @@ class Browser {
     label = 'automation',
     restore = false,
     killOthers = false,
-    withExtension = true,
   } = {}) {
     this.profileDir = profileDir;
     this.cdpPort = cdpPort;
@@ -256,10 +232,12 @@ class Browser {
     this.label = label;
     this.restore = restore;
     this.killOthers = killOthers;
-    this.withExtension = withExtension;
     this.pages = new Map();
     this.browserCdp = null;
     this.activeId = null;
+    // Soft per-session active-tab memory: one Edge still owns a single real
+    // active tab, but each CLI session can resolve its own remembered tab.
+    this.sessionActive = new Map();
     this.downloads = [];
     this.edgeInfo = null;
     this.headless = false;
@@ -284,7 +262,6 @@ class Browser {
       cdpPort: this.cdpPort,
       restore: this.restore,
       killOthers: this.killOthers,
-      withExtension: this.withExtension,
     });
     this.edgeInfo = version;
     const cdp = new Cdp(version.webSocketDebuggerUrl, { label: 'browser', timeout: 30000 });
@@ -344,7 +321,7 @@ class Browser {
   async listTargets({ ensure = true } = {}) {
     if (ensure) await this.ensure();
     try {
-      return await fetchJson(`${this.cdpOrigin}/json/list`, 5000);
+      return await fetchJson(`${this.cdpOrigin}/json/list`, 10000);
     } catch (err) {
       throw new Error(`cannot list Edge targets: ${err.message}`);
     }
@@ -382,6 +359,8 @@ class Browser {
     const cdp = new Cdp(target.webSocketDebuggerUrl, { label: `tab:${targetId}`, timeout: 30000 });
     const page = new PageSession({ target, cdp, log });
     page.live = this.label === 'live';
+    // Never silently discard unsaved input in the user's real daily browser.
+    page.beforeunloadPolicy = this.label === 'live' ? 'manual' : 'auto-accept';
     page.defaultScreenshotPath = () =>
       path.join(SHOTS_DIR, `shot-${new Date().toISOString().replace(/[:.]/g, '-')}.png`);
     cdp.on('close', () => {
@@ -399,18 +378,35 @@ class Browser {
     return page;
   }
 
-  async resolve(ref) {
+  async resolve(ref, session) {
     const targets = (await this.listTargets()).filter((t) => t.type === 'page');
     if (this.activeId && !targets.some((t) => t.id === this.activeId)) this.activeId = null;
+    if (session && !targets.some((t) => t.id === this.sessionActive.get(session))) this.sessionActive.delete(session);
     if (!targets.length) {
-      const id = await this.newTab('about:blank', { active: true });
+      const id = await this.newTab('about:blank', { active: true, session });
       return this.attach(id);
     }
     let target;
     const isDefault = ref === undefined || ref === null || ref === '' || ref === 'active';
     if (isDefault) {
-      target = targets.find((t) => t.id === this.activeId) || targets[0];
-      if (!this.activeId) this.activeId = target.id;
+      const remembered = session ? this.sessionActive.get(session) : null;
+      if (session && !remembered) {
+        // Session isolation: this session has no valid remembered tab (none yet,
+        // or it was just closed at line 384). Never borrow the global activeId or
+        // targets[0] — either could be another session's tab. Give this session its
+        // own fresh tab.
+        const id = await this.newTab('about:blank', { active: false, session });
+        return this.attach(id);
+      }
+      target = targets.find((t) => t.id === (remembered || this.activeId));
+      if (session && !target) {
+        // Remembered id no longer resolves: fall back to a fresh session tab.
+        const id = await this.newTab('about:blank', { active: false, session });
+        return this.attach(id);
+      }
+      target = target || targets[0];
+      if (session) this.sessionActive.set(session, target.id);
+      else if (!this.activeId) this.activeId = target.id;
     } else if (typeof ref === 'number' || /^\d+$/.test(String(ref))) {
       target = targets[Number(ref)];
     } else if (/^[0-9a-f]{4,32}$/i.test(String(ref))) {
@@ -433,11 +429,12 @@ class Browser {
     return this.attach(target.id);
   }
 
-  async newTab(url = 'about:blank', { active = true, wait = true } = {}) {
+  async newTab(url = 'about:blank', { active = true, wait = true, session } = {}) {
     await this.ensure();
     const { targetId } = await this.browserCdp.send('Target.createTarget', { url });
     if (active) {
       this.activeId = targetId;
+      if (session) this.sessionActive.set(session, targetId);
       await this.browserCdp.send('Target.activateTarget', { targetId }).catch(() => {});
     }
     for (let i = 0; i < 60; i++) {
@@ -450,9 +447,10 @@ class Browser {
     return targetId;
   }
 
-  async activate(ref) {
-    const page = await this.resolve(ref);
+  async activate(ref, session) {
+    const page = await this.resolve(ref, session);
     this.activeId = page.id;
+    if (session) this.sessionActive.set(session, page.id);
     await this.browserCdp.send('Target.activateTarget', { targetId: page.id }).catch(() => {});
     return { ok: true, tab: page.id };
   }
@@ -537,308 +535,7 @@ class Browser {
   }
 }
 
-class ExtCdp extends EventEmitter {
-  constructor(ext, browserId, tabId) {
-    super();
-    this.ext = ext;
-    this.browserId = browserId;
-    this.tabId = tabId;
-    this.connected = true;
-  }
 
-  send(method, params = {}, opts = {}) {
-    return this.ext.command(
-      this.browserId,
-      { kind: 'cdp', tabId: this.tabId, method, params },
-      opts?.timeout ?? 30000,
-    );
-  }
-
-  close() {
-    this.connected = false;
-    this.emit('close');
-  }
-}
-
-// Controls Edge through the "DSH Edge Bridge" extension (chrome.debugger), which
-// works on the user's real, already-running browser instead of a separate profile.
-class ExtBridge {
-  constructor() {
-    this.clients = new Map();
-    this.pending = new Map();
-    this.nextId = 0;
-    this.activeBrowserId = null;
-  }
-
-  #client(browserId) {
-    let client = this.clients.get(browserId);
-    if (!client) {
-      client = {
-        id: browserId,
-        short: browserId.slice(0, 8),
-        lastSeen: 0,
-        version: '',
-        tabs: [],
-        queue: [],
-        waiter: null,
-        pages: new Map(),
-      };
-      this.clients.set(browserId, client);
-    }
-    return client;
-  }
-
-  #wake(client) {
-    if (!client.waiter || !client.queue.length) return;
-    const waiter = client.waiter;
-    client.waiter = null;
-    waiter(client.queue.shift());
-  }
-
-  #ingest(client, events) {
-    for (const event of events || []) {
-      if (!event || typeof event.tabId !== 'number') continue;
-      if (event.method === '__detached') {
-        this.detach(client.id, event.tabId, event.params?.reason);
-        continue;
-      }
-      const page = client.pages.get(event.tabId);
-      if (page?.cdp) page.cdp.emit('*', event.method, event.params || {});
-    }
-  }
-
-  poll(browserId, version, events) {
-    const client = this.#client(browserId);
-    client.lastSeen = Date.now();
-    if (version) client.version = version;
-    this.activeBrowserId = browserId;
-    this.#ingest(client, events);
-
-    for (const [id, other] of this.clients) {
-      if (id !== browserId && Date.now() - other.lastSeen > 3600000 && other.pages.size === 0) {
-        this.clients.delete(id);
-      }
-    }
-
-    if (client.queue.length) return Promise.resolve(client.queue.shift());
-
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        if (client.waiter === finish) client.waiter = null;
-        resolve(null);
-      }, 15000);
-      const finish = (cmd) => {
-        clearTimeout(timer);
-        resolve(cmd);
-      };
-      if (client.waiter) client.waiter(null);
-      client.waiter = finish;
-    });
-  }
-
-  command(browserId, cmd, timeout = 30000) {
-    const client = this.clients.get(browserId);
-    if (!client) {
-      return Promise.reject(
-        new Error(
-          'the Edge extension is not connected. Run "dshedge live-install", load the extension in Edge, then retry.',
-        ),
-      );
-    }
-    const id = `x${++this.nextId}`;
-    const payload = { id, ...cmd };
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`extension command timed out: ${cmd.kind} ${cmd.method || ''}`.trim()));
-      }, timeout);
-      this.pending.set(id, { resolve, reject, timer });
-      client.queue.push(payload);
-      this.#wake(client);
-    });
-  }
-
-  result(message) {
-    const pending = this.pending.get(message.id);
-    if (!pending) return { ok: true, ignored: true };
-    this.pending.delete(message.id);
-    clearTimeout(pending.timer);
-    if (message.ok) pending.resolve(message.result);
-    else pending.reject(new Error(message.error || 'extension command failed'));
-    return { ok: true };
-  }
-
-  async listTabs(browserId) {
-    const ids = browserId ? [...this.clients.keys()].filter((id) => id === browserId || id.startsWith(browserId)) : [...this.clients.keys()];
-    const out = [];
-    for (const id of ids) {
-      const client = this.clients.get(id);
-      if (!client) continue;
-      if (!browserId && Date.now() - client.lastSeen > 45000) continue;
-      let tabs = client.tabs;
-      try {
-        tabs = (await this.command(id, { kind: 'tabs' }, 8000)) || [];
-        client.tabs = tabs;
-      } catch {
-        /* keep last known */
-      }
-      tabs.forEach((tab, index) => {
-        out.push({
-          ...tab,
-          index,
-          id: `${client.short}:${tab.tabId}`,
-          browser: client.id,
-          browserShort: client.short,
-          attached: client.pages.has(tab.tabId),
-        });
-      });
-    }
-    return out;
-  }
-
-  async #clientFor(browserId) {
-    const now = Date.now();
-    if (browserId) {
-      const match = [...this.clients.keys()].find((id) => id === browserId || id.startsWith(browserId));
-      if (match) return this.clients.get(match);
-    }
-    const fresh = [...this.clients.values()].filter((client) => now - client.lastSeen < 45000);
-    if (this.activeBrowserId) {
-      const active = fresh.find((client) => client.id === this.activeBrowserId);
-      if (active) return active;
-    }
-    return fresh[0] || [...this.clients.values()][0] || null;
-  }
-
-  async resolve(ref, browserId) {
-    const clients = [...this.clients.keys()];
-    if (!clients.length) {
-      throw new Error(
-        'the Edge extension is not connected. Run "dshedge live-install" and load the extracted extension in Edge (edge://extensions).',
-      );
-    }
-    await this.listTabs(browserId).catch(() => null);
-
-    let client = null;
-    let tab = null;
-    let tabId = null;
-
-    if (typeof ref === 'string' && ref.includes(':')) {
-      const [short, rest] = ref.split(':');
-      client = [...this.clients.values()].find((c) => c.id.startsWith(short));
-      tabId = Number(rest);
-    } else {
-      client = await this.#clientFor(browserId);
-      if (!client) throw new Error('the Edge extension is not connected');
-      if (ref === undefined || ref === null || ref === '' || ref === 'active') {
-        tab = client.tabs.find((t) => t.active) || client.tabs[0];
-      } else if (/^\d+$/.test(String(ref))) {
-        const n = Number(ref);
-        if (client.tabs[n]) tab = client.tabs[n];
-        else tab = client.tabs.find((t) => t.tabId === n);
-      } else {
-        tab = client.tabs.find((t) => (t.title || '').includes(String(ref)) || (t.url || '').includes(String(ref)));
-      }
-      tabId = tab?.tabId;
-    }
-
-    if (!client) throw new Error(`no Edge extension client matches: ${ref}`);
-    if (!tabId) {
-      const list = client.tabs.map((t, i) => `${i}:${t.title || t.url}`).join(' | ');
-      throw new Error(`live tab not found: ${ref}. Available: ${list}`);
-    }
-    return this.ensurePage(client.id, tabId);
-  }
-
-  async ensurePage(browserId, tabId) {
-    const client = this.clients.get(browserId);
-    if (!client) throw new Error('the Edge extension is not connected');
-    const existing = client.pages.get(tabId);
-    if (existing?.connected) return existing;
-
-    await this.command(browserId, { kind: 'attach', tabId }, 15000);
-    let tab = client.tabs.find((t) => t.tabId === tabId);
-    if (!tab) {
-      const tabs = await this.command(browserId, { kind: 'tabs' }, 8000).catch(() => []);
-      client.tabs = tabs || [];
-      tab = client.tabs.find((t) => t.tabId === tabId);
-    }
-
-    const cdp = new ExtCdp(this, browserId, tabId);
-    const page = new PageSession({
-      target: { id: `${client.short}:${tabId}`, url: tab?.url || '', title: tab?.title || '' },
-      cdp,
-      log,
-    });
-    page.live = true;
-    page.ext = { browserId, tabId };
-    page.activate = () => this.command(browserId, { kind: 'activate', tabId }, 8000);
-    page.defaultScreenshotPath = () =>
-      path.join(SHOTS_DIR, `live-${new Date().toISOString().replace(/[:.]/g, '-')}.png`);
-    cdp.on('close', () => {
-      if (client.pages.get(tabId) === page) client.pages.delete(tabId);
-    });
-    await page.enable();
-    client.pages.set(tabId, page);
-    return page;
-  }
-
-  detach(browserId, tabId, reason) {
-    const client = this.clients.get(browserId);
-    const page = client?.pages.get(tabId);
-    if (page) {
-      page.dispose();
-      client.pages.delete(tabId);
-      if (reason) log(`extension detached tab ${tabId}: ${reason}`);
-    }
-  }
-
-  async detachTab(ref, browserId) {
-    const page = await this.resolve(ref, browserId);
-    const { browserId: id, tabId } = page.ext;
-    await this.command(id, { kind: 'detach', tabId }, 8000).catch(() => {});
-    this.detach(id, tabId, 'requested');
-    return { ok: true, tab: page.id };
-  }
-
-  async activateTab(ref, browserId) {
-    const page = await this.resolve(ref, browserId);
-    await page.activate();
-    return { ok: true, tab: page.id };
-  }
-
-  async newTab(url, { active = true, browserId } = {}) {
-    const client = await this.#clientFor(browserId);
-    if (!client) throw new Error('the Edge extension is not connected');
-    const result = await this.command(client.id, { kind: 'new', url, active }, 15000);
-    await this.listTabs(client.id).catch(() => {});
-    const tab = client.tabs.find((t) => t.tabId === result?.tabId);
-    return { tab: tab ? `${client.short}:${tab.tabId}` : `${client.short}:${result?.tabId}`, tabs: await this.listTabs(client.id) };
-  }
-
-  async closeTab(ref, browserId) {
-    const page = await this.resolve(ref, browserId);
-    const { browserId: id, tabId } = page.ext;
-    this.detach(id, tabId, 'closing');
-    await this.command(id, { kind: 'close', tabId }, 8000);
-    return { ok: true, closed: page.id, tabs: await this.listTabs(id) };
-  }
-
-  status() {
-    return [...this.clients.values()].map((client) => ({
-      browser: client.id,
-      short: client.short,
-      version: client.version,
-      lastSeen: client.lastSeen,
-      connected: Date.now() - client.lastSeen < 30000,
-      tabs: client.tabs.length,
-      attached: client.pages.size,
-      active: client.id === this.activeBrowserId,
-    }));
-  }
-}
-
-const ext = new ExtBridge();
 
 const browser = new Browser();
 const liveBrowser = new Browser({
@@ -847,12 +544,71 @@ const liveBrowser = new Browser({
   label: 'live',
   restore: true,
   killOthers: true,
-  withExtension: false,
 });
 
 async function resolvePage(body) {
-  if (body.live) return liveBrowser.resolve(body.tab);
-  return browser.resolve(body.tab);
+  if (body.live) return liveBrowser.resolve(body.tab, body.session);
+  return browser.resolve(body.tab, body.session);
+}
+
+// Local-only trace/replay: records bridge actions and combines them with CDP
+// tracing events plus the per-tab console/network buffers into an offline JSON
+// timeline and a self-contained HTML viewer (no cloud, no extra dependencies).
+const traceState = { active: false, startedAt: null, actions: [] };
+
+function summarizeBody(body) {
+  if (!body || typeof body !== 'object') return {};
+  const out = {};
+  for (const key of ['selector', 'uid', 'url', 'text', 'expression', 'tab', 'frame', 'session']) {
+    if (body[key] !== undefined) out[key] = String(body[key]).slice(0, 200);
+  }
+  if (body.files) out.files = body.files.length;
+  return out;
+}
+
+function traceViewHtml(data) {
+  const json = JSON.stringify(data).replace(/</g, '\\u003c');
+  return `<!doctype html><html><head><meta charset="utf-8"><title>dshedge trace ${data.startedAt}</title>
+<style>body{font:13px ui-monospace,Consolas,monospace;background:#111;color:#ddd;margin:20px}
+h2{color:#7cf}table{border-collapse:collapse;width:100%}td,th{border:1px solid #333;padding:4px 6px;text-align:left;vertical-align:top}
+.err{color:#f88}.ok{color:#8f8}.small{max-width:520px;overflow-wrap:anywhere}button{cursor:pointer}</style></head><body>
+<h1>dshedge trace ${data.startedAt}</h1>
+<p>${data.summary.actionCount} actions · ${data.summary.consoleCount} console · ${data.summary.networkCount} network · ${data.summary.errorCount} errors · ${data.summary.traceEventCount} CDP events</p>
+<h2>Actions</h2><table><tr><th>at</th><th>endpoint</th><th>ms</th><th>status</th><th>args</th></tr>
+${data.actions.map((a) => `<tr><td>${a.at}</td><td>${a.path}</td><td>${a.ms}</td><td class="${a.ok ? 'ok' : 'err'}">${a.ok ? 'ok' : 'error'}</td><td class="small">${String(a.error || JSON.stringify(a.args || '')).replace(/</g, '&lt;')}</td></tr>`).join('')}
+</table><h2>Errors / exceptions</h2><table>${data.errors.map((e) => `<tr><td class="err small">${String(e.text || e.error || '').replace(/</g, '&lt;')}</td></tr>`).join('')}</table>
+<h2>Console</h2><table>${data.console.slice(0, 500).map((e) => `<tr><td>${e.level}</td><td class="small">${String(e.text || '').replace(/</g, '&lt;')}</td></tr>`).join('')}</table>
+<h2>Network</h2><table>${data.network.slice(0, 500).map((e) => `<tr><td>${e.method || ''}</td><td>${e.status || ''}</td><td class="small">${String(e.url || '').replace(/</g, '&lt;')}</td></tr>`).join('')}</table>
+<h2>Raw data</h2><details><summary>JSON</summary><pre class="small">${json}</pre></details>
+</body></html>`;
+}
+
+async function collectTraceEvents(target) {
+  const chunks = [];
+  let handle = null;
+  const complete = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Tracing.tracingComplete timed out')), 20000);
+    target.browserCdp.once('Tracing.tracingComplete', (params) => {
+      clearTimeout(timer);
+      handle = params.stream || null;
+      resolve();
+    });
+  });
+  await target.browserCdp.send('Tracing.end');
+  await complete;
+  if (!handle) return [];
+  for (let i = 0; i < 500; i++) {
+    const res = await target.browserCdp.send('IO.read', { handle, size: 1024 * 1024 });
+    if (res.data) chunks.push(res.data);
+    if (res.eof) break;
+  }
+  await target.browserCdp.send('IO.close', { handle }).catch(() => {});
+  try {
+    const parsed = JSON.parse(Buffer.concat(chunks.map((b) => Buffer.from(b, 'base64'))).toString('utf8'));
+    return Array.isArray(parsed.traceEvents) ? parsed.traceEvents : [];
+  } catch {
+    return [];
+  }
 }
 
 function readBody(req) {
@@ -967,16 +723,16 @@ const routes = {
   '/tabs/new': async (body) => {
     const wait = body.wait !== false;
     if (body.live) {
-      const id = await liveBrowser.newTab(body.url || 'about:blank', { active: body.active !== false, wait });
+      const id = await liveBrowser.newTab(body.url || 'about:blank', { active: body.active !== false, wait, session: body.session });
       return { ok: true, tab: id, tabs: await liveBrowser.list() };
     }
-    const id = await browser.newTab(body.url || 'about:blank', { active: body.active !== false, wait });
+    const id = await browser.newTab(body.url || 'about:blank', { active: body.active !== false, wait, session: body.session });
     return { ok: true, tab: id, tabs: await browser.list() };
   },
 
   '/tabs/activate': async (body) => {
-    if (body.live) return { ...(await liveBrowser.activate(body.tab)), tabs: await liveBrowser.list() };
-    const result = await browser.activate(body.tab);
+    if (body.live) return { ...(await liveBrowser.activate(body.tab, body.session)), tabs: await liveBrowser.list() };
+    const result = await browser.activate(body.tab, body.session);
     return { ...result, tabs: await browser.list() };
   },
 
@@ -1092,6 +848,11 @@ const routes = {
     return await page.waitFor(body);
   },
 
+  '/expect': async (body) => {
+    const page = await resolvePage(body);
+    return await page.expect(body);
+  },
+
   '/html': async (body) => {
     const page = await resolvePage(body);
     return await page.getHtml(body);
@@ -1104,6 +865,9 @@ const routes = {
 
   '/snapshot': async (body) => {
     const page = await resolvePage(body);
+    // A uid on /snapshot is a read-only resolution check: verify the ref maps
+    // to a live DOM node before any click is bound to it.
+    if (body.uid !== undefined && body.uid !== null && body.uid !== '') return page.describeUid(body.uid);
     return await page.snapshot(body);
   },
 
@@ -1113,7 +877,14 @@ const routes = {
     if (body.level) entries = entries.filter((e) => e.level === body.level);
     if (body.filter) entries = entries.filter((e) => e.text.includes(body.filter));
     if (body.clear) page.console.length = 0;
-    return { ok: true, tab: page.id, entries, count: entries.length };
+    return {
+      ok: true,
+      tab: page.id,
+      entries,
+      count: entries.length,
+      dropped: page.consoleDropped,
+      cappedAt: page.maxConsole,
+    };
   },
 
   '/network': async (body) => {
@@ -1122,14 +893,29 @@ const routes = {
     if (body.filter) entries = entries.filter((e) => (e.url || '').includes(body.filter));
     if (body.failedOnly) entries = entries.filter((e) => e.failed || (e.status && e.status >= 400));
     if (body.clear) page.network.clear();
-    return { ok: true, tab: page.id, entries, count: entries.length };
+    return {
+      ok: true,
+      tab: page.id,
+      entries,
+      count: entries.length,
+      dropped: page.networkDropped,
+      cappedAt: page.maxNetwork,
+    };
   },
 
   '/network/body': async (body) => {
     const page = await resolvePage(body);
     if (!body.requestId) throw new Error('network/body needs requestId');
-    const res = await page.cdp.send('Network.getResponseBody', { requestId: body.requestId }, { timeout: 30000 });
-    return { ok: true, tab: page.id, body: res.body, base64Encoded: res.base64Encoded };
+    try {
+      const res = await page.cdp.send('Network.getResponseBody', { requestId: body.requestId }, { timeout: 30000 });
+      return { ok: true, tab: page.id, body: res.body, base64Encoded: res.base64Encoded };
+    } catch (err) {
+      throw new Error(
+        `could not read response body for ${body.requestId}: ${err.message}. ` +
+          'The request may be a redirect, still in flight, too large for the CDP buffer, ' +
+          'or its body may have been released; check "dshedge net" for the request metadata.',
+      );
+    }
   },
 
   '/cookies': async (body) => {
@@ -1169,13 +955,14 @@ const routes = {
 
   '/dialog': async (body) => {
     const page = await resolvePage(body);
-    if (body.policy) page.setDialogPolicy(body.policy);
+    if (body.policy || body.beforeunloadPolicy) page.setDialogPolicy(body.policy, body.beforeunloadPolicy);
+    if (body.peek) return { ok: true, tab: page.id, dialog: page.pendingDialog };
     return await page.dialog(body);
   },
 
   '/dialog/policy': async (body) => {
     const page = await resolvePage(body);
-    return page.setDialogPolicy(body.policy);
+    return page.setDialogPolicy(body.policy, body.beforeunloadPolicy);
   },
 
   '/emulate': async (body) => {
@@ -1195,6 +982,83 @@ const routes = {
       directory: body.live ? null : DOWNLOADS_DIR,
       managed: !body.live,
       downloads: target.downloads,
+    };
+  },
+
+  '/trace/start': async () => {
+    await browser.ensure();
+    if (traceState.active) throw new Error('a trace is already running; stop it first');
+    await browser.browserCdp.send('Tracing.start', {
+      categories: 'devtools.timeline,disabled-by-default-devtools.timeline,blink.user_timing,toplevel,v8',
+      transferMode: 'ReturnAsStream',
+    });
+    traceState.active = true;
+    traceState.startedAt = new Date().toISOString();
+    traceState.actions = [];
+    return { ok: true, startedAt: traceState.startedAt };
+  },
+
+  '/trace/stop': async () => {
+    if (!traceState.active) throw new Error('no trace is running; run "dshedge trace start" first');
+    const startedAt = traceState.startedAt;
+    const events = await collectTraceEvents(browser);
+    const consoleEntries = [];
+    const networkEntries = [];
+    const errors = [];
+    for (const page of browser.pages.values()) {
+      for (const e of page.console) {
+        consoleEntries.push({ tab: page.id, ...e });
+        if (e.level === 'exception' || e.level === 'error') errors.push({ tab: page.id, ...e });
+      }
+      for (const e of page.network.values()) networkEntries.push({ tab: page.id, ...e });
+    }
+    const data = {
+      app: 'dsh-edge-bridge',
+      version: VERSION,
+      startedAt,
+      endedAt: new Date().toISOString(),
+      durationMs: Date.now() - Date.parse(startedAt),
+      actions: traceState.actions,
+      console: consoleEntries,
+      network: networkEntries,
+      errors,
+      traceEvents: events.slice(0, 5000),
+      summary: {
+        actionCount: traceState.actions.length,
+        consoleCount: consoleEntries.length,
+        networkCount: networkEntries.length,
+        errorCount: errors.length,
+        traceEventCount: events.length,
+      },
+    };
+    const stamp = startedAt.replace(/[:.]/g, '-');
+    const jsonPath = path.join(TRACES_DIR, `trace-${stamp}.json`);
+    const htmlPath = path.join(TRACES_DIR, `trace-${stamp}.html`);
+    fs.writeFileSync(jsonPath, JSON.stringify(data, null, 2));
+    fs.writeFileSync(htmlPath, traceViewHtml(data));
+    traceState.active = false;
+    traceState.startedAt = null;
+    return { ok: true, json: jsonPath, html: htmlPath, summary: data.summary };
+  },
+
+  '/trace/show': async (body) => {
+    const dir = TRACES_DIR;
+    if (!body.file) {
+      const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort().reverse() : [];
+      return { ok: true, traces: files.map((f) => ({ file: path.join(dir, f), name: f })) };
+    }
+    const file = path.resolve(body.file);
+    if (path.dirname(file) !== path.resolve(dir)) throw new Error('trace file must be inside the bridge traces directory');
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return {
+      ok: true,
+      file,
+      html: file.replace(/\.json$/i, '.html'),
+      summary: data.summary,
+      actions: data.actions.slice(0, 200),
+      errors: (data.errors || []).slice(0, 100),
+      startedAt: data.startedAt,
+      endedAt: data.endedAt,
     };
   },
 
@@ -1231,44 +1095,6 @@ function httpStatusFor(err) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://127.0.0.1:${BRIDGE_PORT}`);
 
-  if (url.pathname === '/ext-update.xml') {
-    let version = '1.3.0';
-    try {
-      version = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'manifest.json'), 'utf8')).version || version;
-    } catch {
-      /* keep default */
-    }
-    if (!EXT_ID || !fs.existsSync(EXT_CRX)) {
-      sendJson(res, 404, { ok: false, error: { message: 'extension.crx is not packed yet' } });
-      return;
-    }
-    const xml =
-      `<?xml version='1.0' encoding='UTF-8'?>\n` +
-      `<gupdate xmlns='http://www.google.com/update2/response' protocol='2.0'>\n` +
-      `  <app appid='${EXT_ID}'>\n` +
-      `    <updatecheck codebase='http://127.0.0.1:${BRIDGE_PORT}/ext.crx' version='${version}' />\n` +
-      `  </app>\n` +
-      `</gupdate>\n`;
-    res.writeHead(200, { 'content-type': 'application/xml; charset=utf-8', 'cache-control': 'no-store' });
-    res.end(xml);
-    return;
-  }
-
-  if (url.pathname === '/ext.crx') {
-    if (!fs.existsSync(EXT_CRX)) {
-      sendJson(res, 404, { ok: false, error: { message: 'extension.crx is not packed yet' } });
-      return;
-    }
-    const buffer = fs.readFileSync(EXT_CRX);
-    res.writeHead(200, {
-      'content-type': 'application/x-chrome-extension',
-      'content-length': buffer.length,
-      'cache-control': 'no-store',
-    });
-    res.end(buffer);
-    return;
-  }
-
   if (url.pathname === '/health') {
     sendJson(res, 200, {
       ok: true,
@@ -1280,43 +1106,12 @@ const server = http.createServer(async (req, res) => {
       edgeConnected: Boolean(browser.browserCdp?.connected),
       edge: browser.edgeInfo?.Browser || null,
       tabs: browser.pages.size,
-      extensions: ext.status(),
       live: {
         connected: Boolean(liveBrowser.browserCdp?.connected),
         port: LIVE_CDP_PORT,
         profile: DAILY_PROFILE,
       },
     });
-    return;
-  }
-
-  if (url.pathname.startsWith('/ext/')) {
-    if (req.headers['x-dsh-ext-token'] !== EXT_TOKEN) {
-      sendJson(res, 401, { ok: false, error: { message: 'invalid or missing x-dsh-ext-token' } });
-      return;
-    }
-    let extBody;
-    try {
-      extBody = await readBody(req);
-    } catch (err) {
-      sendJson(res, 400, { ok: false, error: { message: err.message } });
-      return;
-    }
-    if (url.pathname === '/ext/poll') {
-      const command = await ext.poll(extBody.browserId || 'unknown', extBody.version, extBody.events);
-      if (!command) {
-        res.writeHead(204);
-        res.end();
-        return;
-      }
-      sendJson(res, 200, command);
-      return;
-    }
-    if (url.pathname === '/ext/result') {
-      sendJson(res, 200, ext.result(extBody));
-      return;
-    }
-    sendJson(res, 404, { ok: false, error: { message: `unknown extension endpoint: ${url.pathname}` } });
     return;
   }
 
@@ -1367,8 +1162,32 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 404, { ok: false, error: { message: `unknown endpoint: ${url.pathname}` } });
       return;
     }
-    const result = await handler(body);
-    sendJson(res, 200, result);
+    const started = Date.now();
+    try {
+      const result = await handler(body);
+      if (traceState.active) {
+        traceState.actions.push({
+          at: new Date(started).toISOString(),
+          path: url.pathname,
+          ms: Date.now() - started,
+          ok: true,
+          args: summarizeBody(body),
+        });
+      }
+      sendJson(res, 200, result);
+    } catch (err) {
+      if (traceState.active) {
+        traceState.actions.push({
+          at: new Date(started).toISOString(),
+          path: url.pathname,
+          ms: Date.now() - started,
+          ok: false,
+          error: err.message,
+          args: summarizeBody(body),
+        });
+      }
+      throw err;
+    }
   } catch (err) {
     log('request failed', url.pathname, err.message);
     sendJson(res, httpStatusFor(err), {

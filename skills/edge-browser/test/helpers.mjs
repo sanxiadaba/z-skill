@@ -84,7 +84,6 @@ export async function createHarness() {
     DSH_EDGE_BRIDGE_PORT: String(bridgePort),
     DSH_EDGE_CDP_PORT: String(cdpPort),
     DSH_EDGE_LIVE_CDP_PORT: String(livePort),
-    DSH_EDGE_EXTENSION: '0',
   };
   return { temp, env };
 }
@@ -149,19 +148,38 @@ export function runCliAsync(args, env, { timeout = 120000 } = {}) {
   });
 }
 
-export async function waitFor(fn, { timeout = 15000, interval = 100, label = 'condition' } = {}) {
+export async function waitFor(fn, { timeout = 15000, interval = 100, label = 'condition', isReady = (v) => Boolean(v) } = {}) {
   const deadline = Date.now() + timeout;
   let last;
   while (Date.now() < deadline) {
     try {
       last = await fn();
-      if (last) return last;
+      if (isReady(last)) return last;
     } catch (err) {
       last = err;
     }
     await sleep(interval);
   }
   throw new Error(`timed out waiting for ${label}: ${last instanceof Error ? last.message : JSON.stringify(last)}`);
+}
+
+// Deterministic per-test reset: dialog policy back to dismiss, any pending
+// dialog cleared, and the active tab pinned to a known one. Callers invoke this
+// explicitly from beforeEach so a dialog or stale activeId cannot leak between
+// tests (which made dialog/download tests order-dependent).
+export function resetDialogAndActiveTab(env) {
+  try {
+    runCli(['dialog-policy', 'dismiss'], env, { json: false, timeout: 15000 });
+    runCli(['dialog', '--dismiss'], env, { json: false, timeout: 15000 });
+  } catch {
+    /* bridge may be restarting; next attempt will see it */
+  }
+  try {
+    const tabs = runOk(['tabs'], env, { timeout: 15000 }).json.tabs;
+    if (tabs.length) runOk(['activate', tabs[0].id], env, { timeout: 15000 });
+  } catch {
+    /* no tabs yet or bridge restarting */
+  }
 }
 
 export function state(env) {

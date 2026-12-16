@@ -94,12 +94,15 @@ class ElfPatchTests(unittest.TestCase):
         self.assertIn("add_section", ctx.exception.hint)
         self.assertEqual(self.path.read_bytes(), build_elf())
 
-    def test_detour_on_elf_is_rejected(self):
-        with self.assertRaises(ReError) as ctx:
-            patch.patch_file(self.path, [
-                {"kind": "detour", "at": hex(PAYLOAD_VADDR), "code": "c0035fd6"},
-            ])
-        self.assertIn("ELF", ctx.exception.message)
+    def test_detour_on_arm64_elf_is_supported(self):
+        # P1-3：AArch64 ELF 现在支持 B/BL detour（不再一律拒绝）
+        result = patch.patch_file(self.path, [
+            {"kind": "detour", "at": hex(PAYLOAD_VADDR), "code": "c0035fd6"},
+        ])
+        self.assertTrue(result["ok"], result.get("errors"))
+        labels = [c["label"] for c in result["changes"]]
+        self.assertIn("detour.site", labels)
+        self.assertIn("detour.cave", labels)
 
     def test_out_of_range_offset_is_rejected_without_writing(self):
         with self.assertRaises(ReError) as ctx:

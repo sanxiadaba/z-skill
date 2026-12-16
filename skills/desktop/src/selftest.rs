@@ -7,7 +7,7 @@ use crate::input;
 use crate::win;
 use serde_json::{Value, json};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -29,6 +29,9 @@ struct Counters {
     click_y: AtomicI32,
     last_vk: AtomicIsize,
     chars: Mutex<String>,
+    /// 模拟 toggle 控件的状态：语义动作后延迟翻转，回退点击则立即翻转。
+    toggle_state: AtomicBool,
+    toggle_clicks: AtomicI32,
 }
 
 static STATE: std::sync::OnceLock<Counters> = std::sync::OnceLock::new();
@@ -47,6 +50,8 @@ fn counters() -> &'static Counters {
         click_y: AtomicI32::new(-1),
         last_vk: AtomicIsize::new(0),
         chars: Mutex::new(String::new()),
+        toggle_state: AtomicBool::new(false),
+        toggle_clicks: AtomicI32::new(0),
     })
 }
 
@@ -74,10 +79,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_LBUTTONDOWN => {
             c.lbutton_down.fetch_add(1, Ordering::SeqCst);
-            c.click_x
-                .store((lp.0 & 0xffff) as i16 as i32, Ordering::SeqCst);
-            c.click_y
-                .store(((lp.0 >> 16) & 0xffff) as i16 as i32, Ordering::SeqCst);
+            let x = (lp.0 & 0xffff) as i16 as i32;
+            let y = ((lp.0 >> 16) & 0xffff) as i16 as i32;
+            c.click_x.store(x, Ordering::SeqCst);
+            c.click_y.store(y, Ordering::SeqCst);
+            // 右下角是模拟 toggle 控件：点一次立即翻转状态并计数。
+            // 其它检查用的坐标（60,80 / 20,20 / 40..220,200..260）都不会落进这里。
+            if (250..420).contains(&x) && (170..300).contains(&y) {
+                let prev = c.toggle_state.load(Ordering::SeqCst);
+                c.toggle_state.store(!prev, Ordering::SeqCst);
+                c.toggle_clicks.fetch_add(1, Ordering::SeqCst);
+            }
         }
         WM_LBUTTONUP => {
             c.lbutton_up.fetch_add(1, Ordering::SeqCst);
@@ -253,6 +265,25 @@ pub fn run() -> Result<Value> {
         wc == -120,
     );
 
+    // 1c-2) 副屏负坐标：不移动窗口（会扰动前台/光标的物理布局不变量），
+    // 直接向子 HWND 投递带负屏幕坐标的 WM_MOUSEWHEEL，验证 16 位有符号编码 +
+    // 子窗口消息过程在负坐标下仍收到正确的 delta。
+    {
+        const WM_MOUSEWHEEL: u32 = 0x020A;
+        let (nx, ny) = (-412i32, -331i32); // 典型副屏负坐标
+        let lp = crate::input::wheel_lparam(nx, ny);
+        let wp = ((-120i32 as u32) << 16) as usize;
+        let posted = input::post(child_hwnd, WM_MOUSEWHEEL, wp, lp);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let nw = c.wheel_child.load(Ordering::SeqCst);
+        check(
+            "bg_wheel_negative_coords",
+            "child wheel delta with negative screen coords",
+            format!("coords=({nx},{ny}) child_wheel={nw} posted={posted}"),
+            posted && nw == wc - 120,
+        );
+    }
+
     // 1d) 拖拽：按下/抬起都要落在同一个（父）窗口上，且中间要有移动。
     let before_down = c.lbutton_down.load(Ordering::SeqCst);
     let before_up = c.lbutton_up.load(Ordering::SeqCst);
@@ -340,6 +371,93 @@ pub fn run() -> Result<Value> {
             && cursor_after_ok
             && pt_before.x == pt_after.x
             && pt_before.y == pt_after.y,
+    );
+
+    // 8) 延迟 > 回读预算才更新状态的 toggle：语义动作先投，回读时状态还没变。
+    //    默认绝不补第二次点击（避免双翻转）；只有 opt-in --fallback 才回退。
+    let delayed_toggle = |cfg: crate::act::VerifyConfig| -> (String, i32, bool) {
+        let before = counters().toggle_clicks.load(Ordering::SeqCst);
+        let act = || {
+            let c = counters();
+            std::thread::spawn(move || {
+                // 模拟慢响应程序：600ms 后才真正翻转状态。
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                c.toggle_state.store(true, Ordering::SeqCst);
+            });
+            Ok::<(), DeskError>(())
+        };
+        let read = || Some(counters().toggle_state.load(Ordering::SeqCst));
+        let fallback = || {
+            let (sx, sy) = win::client_to_screen(hwnd, 320, 220);
+            input::click_screen(hwnd, sx, sy, input::Button::Left)
+        };
+        let (mode, _) = crate::act::verify_actions(
+            "toggle",
+            crate::act::Verify::Flips,
+            cfg,
+            read,
+            act,
+            fallback,
+        )
+        .unwrap_or_else(|e| {
+            (
+                format!("ERROR:{}", e.code),
+                crate::input::ForegroundState::None,
+            )
+        });
+        let clicks = counters().toggle_clicks.load(Ordering::SeqCst) - before;
+        (mode, clicks, counters().toggle_state.load(Ordering::SeqCst))
+    };
+
+    counters().toggle_state.store(false, Ordering::SeqCst);
+    let (default_mode, default_clicks, state_at_return) =
+        delayed_toggle(crate::act::VerifyConfig {
+            budget_ms: 400,
+            fallback: false,
+        });
+    check(
+        "toggle_delayed_default_no_second_click",
+        "mode=semantic:toggle-unverified clicks=0",
+        format!("mode={default_mode} clicks={default_clicks} state={state_at_return}"),
+        default_mode == "semantic:toggle-unverified" && default_clicks == 0,
+    );
+    // 等 600ms 延迟翻转落地：状态应只翻一次到 true（若补了第二次点击会翻回 false）。
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let final_state = counters().toggle_state.load(Ordering::SeqCst);
+    check(
+        "toggle_delayed_single_flip",
+        "state=true",
+        format!("state={final_state}"),
+        final_state,
+    );
+
+    counters().toggle_state.store(false, Ordering::SeqCst);
+    let (fb_mode, fb_clicks, _) = delayed_toggle(crate::act::VerifyConfig {
+        budget_ms: 50,
+        fallback: true,
+    });
+    check(
+        "toggle_delayed_optin_fallback",
+        "mode=bg:toggle-fallback clicks=1",
+        format!("mode={fb_mode} clicks={fb_clicks}"),
+        fb_mode == "bg:toggle-fallback" && fb_clicks == 1,
+    );
+
+    // 9) 前台三态：抢占后拒绝还原必须是 Unrestored，不能被当成 None。
+    let fa = HWND(std::ptr::without_provenance_mut(1));
+    let fb = HWND(std::ptr::without_provenance_mut(2));
+    check(
+        "foreground_refused_restore_is_unrestored",
+        "Unrestored",
+        format!("{:?}", crate::input::classify_foreground(fa, fb, false)),
+        crate::input::classify_foreground(fa, fb, false)
+            == crate::input::ForegroundState::Unrestored,
+    );
+    check(
+        "foreground_restored_is_tri_state",
+        "Restored",
+        format!("{:?}", crate::input::classify_foreground(fa, fb, true)),
+        crate::input::classify_foreground(fa, fb, true) == crate::input::ForegroundState::Restored,
     );
 
     unsafe {

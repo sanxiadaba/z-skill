@@ -29,16 +29,24 @@ Qt 程序、Win32 自绘界面、把控件拆成子 HWND 的上位机，恰好�
 
 - **快照是扁平的**（带 `depth`），输出是紧凑 JSON（`--pretty` 可读）；默认 `limit 300`，截断时 `truncated:true`。
 - **快照只保留最近 30 份**；`wait` 和 `--verify` 不落盘，不会挤掉你的 ref。
-- **元素身份 = 路径 +（角色、名字、automation_id、矩形）**，窗口里有两个「打开」按钮也能精确定位。
+- **元素身份 = 路径 +（角色、名字、automation_id）**。按快照路径取元素时（快路径）再校验实时矩形：
+  中心距 ≤ 8px 或重叠 > 50% 才算命中，两个同名按钮换位也不会静默点错。快照里取不到矩形的元素
+  跳过这一步，靠身份唯一性保护。路径失效后退回 `locate`：按同一身份找候选，唯一命中直接用，
+  多个候选再按矩形重叠 > 30% 消歧——窗口整体移动/滚动时 ref 不会全部失效。
 - **属性走 UIA CacheRequest**，一个元素一次跨进程调用。Qt 窗口 130 个元素约 30 ms。
-- **每个动作后的回读验证**：`select`/`toggle` 读状态、列表项 `invoke` 读选中态、`set` 返回 `value_matches`；
-  程序收了没反应就自动退回后台点击，结果里的 `mode` 会写成 `semantic:*` 或 `bg:*-fallback`。
+- **每个动作后的回读验证**：`select`/`toggle` 读状态、列表项 `invoke` 读选中态、`set` 返回 `value_matches`。
+  回读预算 `--verify-ms N`（默认 400ms，原来固定 150ms）。`select` / 列表项 `invoke`（Becomes）回读没变
+  会自动退回后台点击；`toggle`（Flips）默认**不回退**——响应慢的程序回读时状态还没更新，再点一次会把它
+  翻回去造成双动作，所以只返回 `semantic:toggle-unverified` + `note` 提示重新读状态确认。
+  确认目标确实没反应时才加 `--fallback` 启用旧回退逻辑。结果的 `mode` 为 `semantic:*` /
+  `bg:*-fallback` / `semantic:*-unverified`；`before` 读不到状态时也纳入验证，不再直接放行。
 - **后台点击会做客户区边界检查**：元素滚出视口时直接报 `POINT_OUTSIDE`，不会静默点空。
 - **消息投给坐标下最深的子窗口**：经典 Win32 程序把页签/工具条做成子 HWND，投给顶层窗口等于没点。
 - **键盘消息发给真正有焦点的子控件**（线程 `hwndFocus` → 可聚焦的 edit/document → 顶层窗口），
   否则 Win32 程序收不到。
-- **文本输入**逐字投 `WM_CHAR`，ASCII 和中文都走这条路（绕过输入法）；
-  `--method paste` 只在目标不认 `WM_CHAR` 时用。
+- **文本输入**逐 UTF-16 code unit 投 `WM_CHAR`，ASCII、中文、emoji（BMP 外字符占两个 code unit）
+  都走这条路（绕过输入法）；返回的 `chars` 是 **UTF-16 code unit 数**（与实际投递的 WM_CHAR 数一致），
+  不是 Unicode 标量字符数。`--method paste` 只在目标不认 `WM_CHAR` 时用。
 - **截图是客户区 1:1 像素**：和 UIA 报的屏幕坐标能直接对上。
 
 ## 安装
@@ -72,10 +80,13 @@ if (-not (Test-Path $desk)) { $desk = (Get-Command desk.exe).Source }
 
 & $desk windows                        # 有哪些窗口
 & $desk windows --all --title 记事本   # 连隐藏窗口一起看，按标题过滤
-& $desk watch --seconds 5 --all        # 5 秒内的窗口变化事件
+& $desk watch --seconds 5 --all        # 5 秒内的窗口变化事件（轮询 HWND）
+& $desk watch --uia --window w-1234 --seconds 5  # 订阅 UIA 结构变化（控件增删/重排）
 & $desk state --pid $pid               # 进程/窗口健康（响应、挂起、线程）
 & $desk snap --window w-1234 --actionable   # 读界面，拿 @ref
 & $desk click '@smwvx9pfk:e7' --window w-1234   # 语义优先，走不通自动后台注入
+& $desk key ctrl+s --pid 2080         # 按 pid 定位目标窗口（也可 --exe notepad.exe）
+& $desk type "hi" --exe Code.exe      # 按进程名定位（不区分大小写，跳幽灵/隐藏窗口）
 & $desk type "hello" --window w-1234  # 后台打字，不抢前台
 & $desk shot --window w-1234 --out C:\temp\a.png
 & $desk selftest                       # 自测，不需要任何外部程序
@@ -85,7 +96,7 @@ if (-not (Test-Path $desk)) { $desk = (Get-Command desk.exe).Source }
 
 ```json
 {"version":"0.1.0","ok":true,"command":"snap","elapsed_ms":31,
- "side_effects":{"foreground_restored":false},"data":{...}}
+ "side_effects":{"foreground_restored":false,"foreground_stolen":false},"data":{...}}
 {"version":"0.1.0","ok":false,"command":"click",
  "error":{"code":"STALE_REF","message":"界面已变化…","retry":"safe"}}
 ```
@@ -221,8 +232,11 @@ hung,ghost,owner,foreground}`。
 
 - 动作只有两条路：UIA 语义（Invoke/Select/Toggle/SetValue/Expand/Scroll/ScrollItem），
   或向目标窗口投递消息（`WM_LBUTTONDOWN/UP`、`WM_CHAR`、`WM_KEYDOWN`、`WM_MOUSEWHEEL`）。
-- 每条命令结束时都会核对前台窗口：被目标程序（Qt、模态对话框）抢走就立刻还原，
-  `side_effects.foreground_restored` 说明发生过并已还原。
+- 每条命令结束时都会核对前台窗口：被目标程序（Qt、模态对话框）抢走就立刻还原。
+  抢占是**三态**的：每个动作输出 `foreground: {stolen, restored}`，顶层
+  `side_effects.foreground_restored` / `side_effects.foreground_stolen` 采用同一判定。
+  `stolen:true, restored:false` 表示发生过抢占但 `SetForegroundWindow` 被拒绝（Unrestored），
+  需要人工注意；`stolen:false` 表示没人抢前台。
 - `launch` / `restore` 用 `SW_SHOWNOACTIVATE`，`move` / `resize` 用 `SWP_NOACTIVATE`，都不激活窗口。
 - `focus` 命令已删除（调用返回 `DISABLED`）；`--mode physical` 已删除（返回 `BAD_ARGS`）。
 - 需要临时压住"自己定时置顶"的上位机时用 `desk guard --seconds N`。
@@ -237,7 +251,10 @@ UIPI（User Interface Privilege Isolation）规定：**低级别进程不能把�
 
 - `status` 报自身的级别，`windows` / `info` 报目标的级别（如 `high (0x3000)`）。
 - 动作前先比较：低于目标就直接返回 `ELEVATION_MISMATCH`，附上两边的级别和目标进程，
-  不会让动作"静默失败"。
+  不会让动作"静默失败"。窗口管理（`close` / `move` / `resize` / `minimize` / `maximize` /
+  `restore`）也做同样的前置检查。
+- `close` 发完 `WM_CLOSE` 不会只看"消息投递成功"：会短轮询 `IsWindow`（最多 500ms）回读，
+  返回 `closed:true/false`（同时保留 `close_sent`），避免"发成功了但窗口还在"的假成功。
 - `desk elevate -- <命令>`：以管理员身份重新执行同一条命令（弹一次 UAC），
   结果通过临时文件带回并原样返回。
 
@@ -256,7 +273,7 @@ UIPI（User Interface Privilege Isolation）规定：**低级别进程不能把�
 - **提权窗口**：本进程需要与目标同级或更高完整性，否则消息会被 UIPI 丢弃。
 - **输入法**：`type` 默认走 `WM_CHAR`，会绕过输入法；`--method paste` 会临时占用剪贴板，命令结束会恢复原文本；原本不是文本（图片/文件）时无法还原，返回里 `clipboard_restored:false`。
 - **看门狗**：UIA / PrintWindow 都是阻塞调用，单条命令默认 60 秒（`DESK_WATCHDOG_MS` 可调）没返回就报 `WATCHDOG_TIMEOUT` 并退出，不会永久挂住；`--timeout-ms` / `--seconds` 会按声明值放宽。
-- **`key` 是 best-effort**：投递的是窗口消息，不经过目标线程的 TranslateAccelerator，少数程序的快捷键可能不触发；文档与返回里的 `mode` 会说明走的是投递路径。
+- **`key` 是 best-effort**：`WM_KEYDOWN/UP` 用 `PostMessage` 投进目标线程消息队列，消息循环有机会跑 `TranslateAccelerator` / `IsDialogMessage`；但少数程序只认真实输入，快捷键仍可能不触发。返回里的 `mode` 会说明走的是投递路径。
 - 只支持 Windows 10 1809+ / Windows 11。
 
 ## 开发

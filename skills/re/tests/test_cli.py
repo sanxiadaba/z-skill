@@ -59,6 +59,51 @@ class CliTests(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("--base", done.stderr)
 
+    def test_proto_on_sparse_huge_file_errors_not_oom(self):
+        """B3：用户可控裸帧文件超上限要明确报错（exit 2），不整读 OOM。"""
+        huge = self.dir / "huge.bin"
+        with huge.open("wb") as fh:
+            fh.truncate(3 << 30)  # 逻辑 3 GiB > MAX_INPUT(2 GiB)，sparse 不占盘
+        done = run("proto", str(huge), "--frame", "16")
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("太大", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+
+    def test_hex_to_ihex_roundtrip(self):
+        """P2-5：hex -> ihex -> 再读回，段内容逐字节一致；也验证 bin 中转。"""
+        sys.path.insert(0, str(ROOT / "src"))
+        from pwre import firmware, hexfile
+        from pwre.image import Image, Segment
+
+        src_hex = self.dir / "src.hex"
+        image = Image([Segment(0x08000000, b"\x01\x02\x03\x04"),
+                       Segment(0x08000010, b"\xaa\xbb\xcc\xdd")])
+        src_hex.write_text(hexfile.write_ihex(image), encoding="utf-8")
+        img0 = firmware.load(src_hex)
+        self.assertEqual(img0.errors, [])
+
+        out_hex = self.dir / "out.hex"
+        done = run("hex", str(src_hex), "--to", "ihex", "--out", str(out_hex))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(out_hex.is_file())
+        img1 = firmware.load(out_hex)
+        self.assertEqual(img1.errors, [])
+        self.assertEqual([(s.addr, s.data) for s in img1.segments],
+                         [(s.addr, s.data) for s in img0.segments])
+
+        # bin 中转：hex -> bin -> ihex
+        bin_out = self.dir / "mid.bin"
+        done = run("hex", str(src_hex), "--to", "bin", "--out", str(bin_out))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        bin_hex = self.dir / "frombin.hex"
+        done = run("hex", str(bin_out), "--base", "0x08000000",
+                   "--to", "ihex", "--out", str(bin_hex))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        img2 = firmware.load(bin_hex)
+        self.assertEqual(img2.errors, [])
+        self.assertEqual(img2.segments[0].addr, 0x08000000)
+        self.assertEqual(img2.segments[0].data[:4], b"\x01\x02\x03\x04")
+
 
 if __name__ == "__main__":
     unittest.main()

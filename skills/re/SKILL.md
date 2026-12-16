@@ -76,25 +76,27 @@ frida 16.7.19 与 server 必须同版本；不认全局代理的 app 需要透�
 | `re blob 文件 [--chunks N]` | 未知 blob：熵剖面、分组大小、ECB 重复、magic、解压命中与中文下一步 |
 | `re inject 文件 --dll X.dll --func Y [--out z] [--smoke 3]` | 给 PE 注入 DLL（导入描述符 + 入口桩），自检不过不落盘 |
 | `re win [--all] [--pid N] [--watch 秒] [--state]` | 运行时窗口：隐藏窗/进程归属/卡死/幽灵窗（硬依赖 desk.exe） |
-| `re hex 文件 [--to bin --out x]` | HEX/S-record 段表、校验、转 BIN |
+| `re hex 文件 [--to bin\|ihex --out x]` | HEX/S-record 段表、校验、转 BIN / IHEX |
 | `re fw 文件 [--vectors]` | Cortex-M：SP、Reset、异常、中断表、向量目标 |
 | `re fwmap 文件 [-o 目录]` | 一次产出全量反汇编、函数地图、外设引用（固件结构分析） |
 | `re funcs 文件 [--deep]` | 函数表；固件用向量表当根，PE 默认浅扫 |
 | `re dis 文件 --at 0x... -n 20` | 反汇编；不给 `--at` 时从入口/Reset 开始；有符号用 `--sym` |
 | `re xref 文件 --at 0x...` | 谁引用这个地址 |
 | `re decompile 文件 --at 0x...` | 反编译一个函数（Ghidra，首次较慢） |
+| `re decompile 文件 --at ... [--no-cache]` | 反编译；默认按 (sha256, 地址) 缓存，第二次直接命中，`--no-cache` 强制重算 |
 | `re decompile-all 文件 -o all.c` | 所有函数反编译到一个文件 |
 | `re diff A B` | 两版差在哪 |
-| `re unpack 文件 [-o 目录]` | 剥包：zip/apk/jar/asar/tar/gz/xz/zst/cab/msi/pyinstaller、**UPX 壳的 PE** |
+| `re unpack 文件 [-o 目录] [--recursive]` | 剥包：zip/apk/jar/asar/tar/gz/xz/zst/cab/msi/pyinstaller、**UPX 壳的 PE**；`--recursive` 用可选 binwalk/unblob 递归提取固件 |
 | `re apk 文件` | APK 结构：包名/版本/权限/框架(Flutter/RN/Unity)/加固特征/原生库/SDK 线索 |
 | `re apk 文件 --java/--smali` | jadx 反编译 / apktool 解包 |
-| `re patch --plan p.json [--dry-run]` | 按计划改字节、加节、装跳板、`add_import`/`entry_stub` 注入；写完自检并逐条回报改了哪里 |
+| `re patch --plan p.json [--dry-run]` | 按计划改字节（`asm` 字段走可选 keystone）、加节、装跳板（x86/x64 PE 与 ARM64 ELF）、`add_import`/`entry_stub` 注入；写完自检并逐条回报改了哪里 |
 | `re repack in.apk -o out.apk --sign …` | 重打包：替换条目、4 字节对齐、重签（v1/v2/v3）、校验；`--gen-key` 现场生成密钥 |
 | `re gate 文件 [--probe URL]` | 判定"客户端可改 / 疑似服务端权威 / 证据不足"，给信号与下一步 |
 | `re chip` | J-Link + SWD：`--info` 探测、`--dump` 读回、`--compare` 与固件比对、`--flash --yes` 烧写 |
 | `re serial` | 串口：`--list`、`--listen N`、`--loopback` 环回自检、`--send text:…/hex:…` |
 | `re mem` | 列进程、列模块、按地址 dump（Windows） |
-| `re proto` | 把抓包按帧切分，指出恒定位与变化位 |
+| `re emu 文件 --at 0 --steps 10 [--arch x64]` | 用可选 Unicorn 模拟执行，回答"函数返回什么" |
+| `re proto [--frame N \| --magic HEX \| --varlen ...]` | 把抓包按帧切分，指出恒定位与变化位；支持定长/同步字/变长三种模式 |
 | `re doctor` / `re setup` | 体检与装引擎 |
 | `re dev …` | AVD 生命周期：create/start/stop/status/snapshot/root/install/proxy/ca/doctor |
 | `re dyn …` | frida：scripts/ps/spawn/attach/rpc |

@@ -71,7 +71,8 @@ $ref = ($s.data.elements | Where-Object { $_.name -eq '保存' } | Select-Object
 & $desk snap --window $win.id --actionable --name 保存 | ConvertFrom-Json
 ```
 
-> **所有动作类命令都必须显式给 `--window` 或 `--ref`**，工具不会默认操作前台窗口。
+> **所有动作类命令都必须显式给目标**：`--window <id>`、`--ref <@ref>`、`--pid N` 或
+> `--exe 进程名`（后两者按可见、非幽灵窗口定位，exe 不区分大小写）。工具不会默认操作前台窗口。
 > 输出是紧凑 JSON（一行），需要人看时加 `--pretty`。
 
 `snap` 的输出是扁平列表，`depth` 表示层级：
@@ -91,10 +92,18 @@ $ref = ($s.data.elements | Where-Object { $_.name -eq '保存' } | Select-Object
 | `set` | `set <@ref> "值"`，或 `type --method value --ref @ref` |
 | `expand` | `expand` / `collapse`（菜单、树节点、下拉框） |
 | `scrollitem` | `scrollitem`（把滚出视口的元素滚回来） |
+| `range` | `set <@ref> "数值"`（滑杆/数字框，走 RangeValue） |
+| `grid` | `info <@ref>` 返回 grid 行列；`griditem` 返回单元格位置 |
+| `realize` | `realize <@ref>`（虚拟化列表项实体化，配合 `scrollitem`） |
 
 动作返回里的 `mode` 告诉你实际走了哪条路：`semantic:*` 是 UIA 动作，`bg:*` 是后台注入。
-`select`/`toggle` 和列表项的 `click` 会回读状态，程序收了却没反应时自动退回后台点击
-（`mode` 会是 `bg:select-fallback` / `bg:invoke-fallback`），所以不会出现"返回 ok 但界面没动"。
+回读预算 `--verify-ms N`（默认 400ms）。`select` 和列表项的 `click`（Becomes）回读没变会自动退回
+后台点击（`mode` 为 `bg:select-fallback` / `bg:invoke-fallback`）。`toggle`（Flips）默认**不回退**：
+慢响应时回读可能还没赶上，补第二次点击会把它翻回去，所以只返回 `semantic:toggle-unverified`
+并带 `note` 提示——**先重新 snap 读状态，不要盲目重试**。确认目标确实没反应才加 `--fallback`
+启用旧回退逻辑。每个动作还返回 `foreground: {stolen, restored}` 三态；顶层
+`side_effects.foreground_restored` / `foreground_stolen` 采用同一判定。`stolen:true, restored:false`
+表示抢占后还原被拒绝，需要人工注意。
 
 没有可用 actions 的元素也照样能点：`click` 会自动退回**后台消息注入**（不动物理光标）。
 需要强制走注入就加 `--mode bg`。
@@ -105,10 +114,14 @@ $ref = ($s.data.elements | Where-Object { $_.name -eq '保存' } | Select-Object
 & $desk click  '@s1:e7'                  # 语义优先 → 后台注入兜底
 & $desk click  '@s1:e7' --window w-1234 --mode bg   # 强制后台注入（不动光标）
 & $desk click  '@s1:e7' --verify         # 动作后自动重新读一次状态
+& $desk toggle '@s1:e9' --verify-ms 800   # 回读预算 800ms（默认 400ms）
+& $desk toggle '@s1:e9' --fallback       # opt-in：回读没变才补一次点击（默认不补，防双翻转）
 & $desk click  '@s1:e7' --observe       # 动作前后各看一眼，返回 changes-only 差异摘要
 & $desk toggle '@s1:e9' --window w-1234   # 勾选框
 & $desk set    '@s1:e4' "C:\temp\a.hex" --window w-1234   # 直接赋值，返回 value_matches
 & $desk scrollitem '@s1:e120' --window w-1234   # 滚进可见区
+& $desk set '@s1:e200' '42' --window w-1234     # 滑杆/数字框设值（RangeValue）
+& $desk realize '@s1:e130' --window w-1234     # 虚拟化列表项实体化后再操作
 
 ```
 
@@ -117,7 +130,8 @@ $ref = ($s.data.elements | Where-Object { $_.name -eq '保存' } | Select-Object
 ```powershell
 & $desk key  "ctrl+s" --window $win.id   # best-effort：少数程序不认投递的快捷键
 & $desk key  "enter"  --ref '@s1:e7'
-& $desk type "hello 中文" --window $win.id        # 逐字 WM_CHAR，ASCII 和中文都行
+& $desk type "hello 中文" --window $win.id        # 逐 UTF-16 code unit 投 WM_CHAR；返回的 chars 是 code unit 数
+& $desk key ctrl+s --pid 2080                    # 也可按 --pid / --exe 定位目标窗口
 & $desk type "中文" --ref '@s1:e4' --window $win.id --method value   # 直接写值，最稳
 & $desk type "中文" --window $win.id --method paste  # 只在目标不认 WM_CHAR 时用（剪贴板会恢复）
 ```
@@ -157,7 +171,9 @@ $ref = ($s.data.elements | Where-Object { $_.name -eq '保存' } | Select-Object
 & $desk close    $win.id
 ```
 
-`restore` 只恢复不激活；工具里没有把窗口切到前台的命令。
+`restore` 只恢复不激活；工具里没有把窗口切到前台的命令。窗口管理同样做 UIPI 前置检查
+（目标完整性更高会返回 `ELEVATION_MISMATCH`）；`close` 发完 `WM_CLOSE` 会短轮询 `IsWindow`
+回读，返回 `closed:true/false`（不只是 `close_sent`），避免"发送成功但窗口还在"。
 
 ## 窗口遥测（排障 / 逆向）
 
@@ -168,7 +184,8 @@ $ref = ($s.data.elements | Where-Object { $_.name -eq '保存' } | Select-Object
 & $desk windows                                  # 可见窗口（旧行为）
 & $desk windows --all                            # 含隐藏窗口 / DWM 幽灵窗口
 & $desk windows --all --pid 2080 --title 记事本   # 按进程 + 标题过滤（标题不区分 ASCII 大小写）
-& $desk watch --seconds 5 --interval-ms 200 --all # 5 秒内的窗口变化事件
+& $desk watch --seconds 5 --interval-ms 200 --all # 5 秒内的窗口变化事件（轮询 HWND）
+& $desk watch --uia --window w-20238 --seconds 5  # 订阅该窗口 UIA 结构变化（控件增删/重排，非轮询、不漏瞬时控件）
 & $desk state --pid 3144                         # 进程健康
 & $desk state --window w-20238                   # 由窗口反查进程，并附该窗口详情
 & $desk state                                    # 所有拥有顶层窗口的进程
@@ -201,6 +218,10 @@ $ref = ($s.data.elements | Where-Object { $_.name -eq '保存' } | Select-Object
 `kind` 是 `add` / `remove` / `title` / `shown` / `hidden` / `hung` / `respond`，
 `t_ms` 相对采样开始。"谁先出现、什么时候停止响应"就按这个顺序读。
 `data` 还带 `seconds`、`interval_ms`、`samples`（采样次数）和 `final[]`（最后一次快照，字段同 `windows`）。
+`watch --uia --window <id>` 改用 UIA 结构变化事件订阅（`data.source="uia-events"`，无 `final[]`）：
+`events[] = {t_ms, kind, name}`，`kind` 是 `child-added`/`child-removed`/`children-invalidated`/
+`children-reordered` 等，`t_ms` 同样相对开始采样。它捕获控件增删/重排，捕捉轮询易漏的瞬时控件；
+文本输入（Value 变化）不触发此事件，要去读控件值。
 默认集合与 `windows` 默认视图一致（可见、非工具窗口、标题非空、非本进程）：
 已知窗口变隐藏报 `hidden`（不是 `remove`），再出现报 `shown`；
 新出现的隐藏窗口要加 `--all` 才进集合。
@@ -247,7 +268,7 @@ $ref = ($s.data.elements | Where-Object { $_.name -eq '保存' } | Select-Object
 ```powershell
 & $desk shot --window $win.id --out C:\temp\ui.png   # 客户区 1:1，被遮挡也能拍
 & $desk shot --window $win.id --max-edge 1280 --out C:\temp\ui.png   # 长边缩到 1280，返回 scale 可映射回原图
-& $desk shot --screen 0 --out C:\temp\screen.png     # 整屏
+& $desk shot --screen --out C:\temp\screen.png       # 整屏（--screen 是开关，不跟显示器编号）
 & $desk info '@s1:e7'                                # 单个元素的完整信息
 & $desk wait --window $win.id --text "完成" --timeout-ms 15000   # 标题或界面文本
 & $desk wait --window $win.id --element "button:保存" --timeout-ms 15000

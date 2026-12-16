@@ -20,6 +20,9 @@ client over a local, token-authenticated HTTP API.
 - Frame listing and frame-scoped `eval` / `text` / `html` / `wait`
 - Screenshots (viewport, element, full page), PDF, uploads, downloads
 - Console, exceptions, network requests and response bodies
+- WebSocket frames, streaming (`dataReceived`) counters, response timing and initiators
+- Retrying `expect` assertions, local trace timeline with an offline HTML viewer
+- Full-page PNG stitching beyond the 16384px GPU cap (sections captured while scrolling)
 - Cookies, localStorage/sessionStorage, dialogs, device/network emulation
 - Raw CDP passthrough for anything not wrapped
 - Local-only HTTP API with a per-run token
@@ -92,8 +95,9 @@ bridge daemon
 Why the two profiles: Chromium/Edge 136+ refuse `--remote-debugging-port` when
 `--user-data-dir` is the default Edge profile. A dedicated, path-stable profile avoids
 that restriction and keeps automation away from the user's normal browser state.
-Never change `--user-data-dir` on an existing profile: Edge binds extension and
-sign-in settings to that path and will invalidate them when it changes.
+Never change `--user-data-dir` on an existing profile: Edge binds sign-in settings
+to that path and will invalidate them when it changes. Use the
+stable profile path only; do not rewrite it after first use.
 
 ## Command overview
 
@@ -106,10 +110,11 @@ sign-in settings to that path and will invalidate them when it changes.
 | Window | `window [--maximize|--minimize|--normal] [--width px --height px]` |
 | Frames | `frames`; `eval/text/html/wait --frame <id|url>` |
 | JavaScript | `eval "<expr>"`, `--file script.js` |
-| Read | `snapshot`, `text [sel]`, `html [sel]` |
+| Read | `snapshot [eN]`, `text [sel]`, `html [sel]` |
 | Screenshot / PDF | `shot [path] [--full]`, `pdf [path]` |
-| Input | `click`, `type`, `press`, `hover`, `scroll`, `upload` |
+| Input | `click`, `type`, `press`, `hover`, `scroll`, `upload` (accept a selector or a snapshot `eN` ref) |
 | Debug | `console`, `net`, `body <requestId>`, `cdp <Method> '<json>'` |
+| Assert / trace | `expect "<sel>" --text ...`, `trace start` / `trace stop` / `trace show` |
 | State | `cookies`, `storage`, `dialog`, `downloads`, `emulate` |
 
 Run `dshedge help` for the full command list and `references/api.md` for the
@@ -147,8 +152,9 @@ open or close.
   service workers need raw browser-level CDP (`--tab browser`) with `Target` sessions.
 - The CLI remembers tabs it activated or opened. If you switch tabs manually, use a
   URL substring or full tab id instead of `--tab active`.
-- `chrome-extension://` and `edge://` targets may be restricted by Edge regardless of
-  this tool.
+- `edge://` targets may be restricted by Edge regardless of this tool.
+- Sticky/fixed elements can repeat across stitched segments of a >16384px full-page shot.
+- The live/daily profile does not auto-accept `beforeunload` dialogs; automation does.
 - This is a local developer tool, not a hardened multi-user service.
 
 ## Tests

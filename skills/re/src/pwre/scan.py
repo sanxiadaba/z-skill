@@ -6,6 +6,8 @@
 import re
 from pathlib import Path
 
+from .fread import read_limited
+
 ASCII_RE = rb"[\x20-\x7e]{%d,}"
 UTF16LE_RE = rb"(?:[\x20-\x7e]\x00){%d,}"
 UTF16BE_RE = rb"(?:\x00[\x20-\x7e]){%d,}"
@@ -38,8 +40,11 @@ def _gbk_hits(data: bytes, min_len: int) -> list[tuple[int, str, str]]:
 
 
 def read_bytes(path: Path, limit: int | None = None) -> bytes:
+    if not limit:
+        # 用户可控输入：走有界分块读入，超限明确报错而非 OOM
+        return read_limited(path)
     with open(path, "rb") as fh:
-        return fh.read(limit) if limit else fh.read()
+        return fh.read(limit)
 
 
 def scan(data: bytes, min_len: int = 4, utf16: bool = True,

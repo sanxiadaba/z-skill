@@ -8,13 +8,14 @@ import bz2
 import re
 import os
 import shutil
-import subprocess
 import tarfile
 import zipfile
 from pathlib import Path
 
+from . import engines
 from .detect import packer_name, sniff
 from .errors import ReError
+from .fread import read_limited, read_tail
 
 
 MAX_UNPACK = 2 << 30  # 单个包最多解出 2 GiB，防 zip 炸弹
@@ -183,7 +184,7 @@ def asar_header(raw: bytes) -> tuple[dict, int]:
 
 
 def extract_asar(path: Path, dest: Path) -> list[dict]:
-    raw = path.read_bytes()
+    raw = read_limited(path, limit=MAX_UNPACK)
     header, data_start = asar_header(raw)
 
     out = []
@@ -224,13 +225,7 @@ def extract_cab(path: Path, dest: Path) -> list[dict]:
     if not expand:
         raise ReError("缺少 expand.exe（Windows 自带）", hint="在 Windows 上运行，或装 7-Zip 后用 re unpack")
     dest.mkdir(parents=True, exist_ok=True)
-    result = subprocess.run(
-        [expand, "-F:*", str(path), str(dest)],
-        capture_output=True,
-        text=True,
-        timeout=300,
-        errors="replace",
-    )
+    result = engines.run_plain([expand, "-F:*", str(path), str(dest)], timeout=300)
     if result.returncode != 0:
         raise ReError(f"expand 失败：{result.stderr.strip()[:200]}")
     return _collect(dest)
@@ -241,13 +236,7 @@ def extract_msi(path: Path, dest: Path) -> list[dict]:
     if not msiexec:
         raise ReError("缺少 msiexec（Windows 自带）")
     dest.mkdir(parents=True, exist_ok=True)
-    result = subprocess.run(
-        [msiexec, "/a", str(path), "/qn", f"TARGETDIR={dest}"],
-        capture_output=True,
-        text=True,
-        timeout=600,
-        errors="replace",
-    )
+    result = engines.run_plain([msiexec, "/a", str(path), "/qn", f"TARGETDIR={dest}"], timeout=600)
     if result.returncode != 0:
         raise ReError(
             f"msiexec 解包失败（退出码 {result.returncode}）",
@@ -264,13 +253,7 @@ def extract_7z(path: Path, dest: Path) -> list[dict]:
             hint="装 7-Zip 并确保 7z.exe 在 PATH 上（re doctor 会检测）",
         )
     dest.mkdir(parents=True, exist_ok=True)
-    result = subprocess.run(
-        [exe, "x", "-y", f"-o{dest}", str(path)],
-        capture_output=True,
-        text=True,
-        timeout=600,
-        errors="replace",
-    )
+    result = engines.run_plain([exe, "x", "-y", f"-o{dest}", str(path)], timeout=600)
     if result.returncode != 0:
         raise ReError(f"7z 解包失败：{result.stderr.strip()[:200]}")
     return _collect(dest)
@@ -281,7 +264,7 @@ def extract_pyinstaller(path: Path, dest: Path) -> list[dict]:
     import struct
     import zlib
 
-    raw = path.read_bytes()
+    raw = read_limited(path, limit=MAX_UNPACK)
     cookie = b"MEI\x0c\x0b\x0a\x0b\x0e"
     pos = raw.rfind(cookie)
     if pos < 0:
@@ -312,8 +295,6 @@ def extract_pyinstaller(path: Path, dest: Path) -> list[dict]:
 
 def extract_upx(path: Path, dest: Path) -> list[dict]:
     """UPX 脱壳：调 upx.exe 把它自己解开。"""
-    from . import engines
-
     exe = engines.upx_path()
     if not exe:
         raise ReError(
@@ -379,6 +360,38 @@ def unpack(path: Path, dest: Path, force: bool = False) -> tuple[list[dict], str
     return moved, kind
 
 
+def extract_recursive(path: Path, dest: Path, tool: str | None = None) -> list[dict]:
+    """递归提取固件里嵌的文件系统/压缩包（可选 binwalk/unblob）。
+
+    本机有哪个用哪个（binwalk 优先）；都没有就明确报 code=3 + 安装提示，
+    不静默跳过、不假装成功。走 engines.run_plain 统一超时杀树。
+    """
+    candidates = [tool] if tool else ["binwalk", "unblob"]
+    exe = None
+    name = ""
+    for candidate in candidates:
+        found = shutil.which(candidate)
+        if found:
+            exe, name = found, candidate
+            break
+    if not exe:
+        raise ReError(
+            "缺递归提取工具（binwalk / unblob）",
+            hint="安装一个：pip install binwalk 或 pip install unblob；"
+                 "装好后 re unpack 会自动选用。没有这个工具不影响其它剥包格式",
+            code=3,
+        )
+    dest.mkdir(parents=True, exist_ok=True)
+    if name == "binwalk":
+        cmd = [exe, "-e", "--directory", str(dest), str(path)]
+    else:
+        cmd = [exe, "-d", str(dest), str(path)]
+    result = engines.run_plain(cmd, timeout=600)
+    if result.returncode != 0:
+        raise ReError(f"{name} 递归提取失败（退出码 {result.returncode}）：{(result.stderr or '').strip()[:200]}")
+    return _collect(dest)
+
+
 def _dispatch(path: Path, dest: Path) -> tuple[list[dict], str]:
     info = sniff(path)
     kind = info.kind
@@ -402,7 +415,9 @@ def _dispatch(path: Path, dest: Path) -> tuple[list[dict], str]:
         return extract_msi(path, dest), kind
     if kind in ("7z", "rar"):
         return extract_7z(path, dest), kind
-    if kind in ("pe", "dll") and b"MEI\x0c\x0b\x0a\x0b\x0e" in path.read_bytes()[-2 << 20:]:
+    # 原来的 path.read_bytes()[-2<<20:] 会整读 PE（最危险的 OOM 点）；
+    # 只 seek 读尾部 2 MiB 就够判 MEI cookie。
+    if kind in ("pe", "dll") and b"MEI\x0c\x0b\x0a\x0b\x0e" in read_tail(path, 2 << 20):
         return extract_pyinstaller(path, dest), "pyinstaller"
     if kind in ("pe", "dll") and packer_name(info) == "UPX":
         return extract_upx(path, dest), "upx"

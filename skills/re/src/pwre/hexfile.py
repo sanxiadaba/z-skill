@@ -119,9 +119,10 @@ def parse_srec(text: str) -> Image:
 
 
 def parse(path) -> Image:
-    from pathlib import Path
+    from .fread import read_limited
 
-    raw = Path(path).read_bytes()
+    # 固件文本要整份解析（豁免截断）；有界读入只挡 OOM，不改解析语义
+    raw = read_limited(path)
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:

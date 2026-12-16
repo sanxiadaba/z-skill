@@ -1,4 +1,5 @@
 import http from 'node:http';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -106,6 +107,118 @@ const unicode = page(
    });</script>`,
 );
 
+// Auto-wait + actionability fixtures.
+const actionable = page(
+  'Actionable Fixture',
+  `<h1 id="title">Actionable Fixture</h1>
+   <button id="dup-a" class="dup" onclick="document.getElementById('out').textContent=this.id">Duplicate</button>
+   <button id="dup-b" class="dup" onclick="document.getElementById('out').textContent=this.id">Duplicate</button>
+   <div id="out">idle</div>
+   <a id="next" href="/page2">Next page</a>
+   <input id="uid-input" aria-label="Uid Input">
+   <div id="delayed-slot"></div>
+   <script>
+     setTimeout(() => {
+       const b = document.createElement('button');
+       b.id = 'delayed';
+       b.textContent = 'Delayed';
+       b.onclick = () => { document.getElementById('out').textContent = 'delayed-clicked'; };
+       document.getElementById('delayed-slot').appendChild(b);
+     }, 800);
+   </script>`,
+);
+
+const covered = page(
+  'Covered Fixture',
+  `<h1 id="title">Covered Fixture</h1>
+   <button id="under" onclick="window.__underClicks=(window.__underClicks||0)+1">Under</button>
+   <div id="overlay" onclick="window.__overlayClicks=(window.__overlayClicks||0)+1"
+        style="position:fixed;left:0;top:0;width:100%;height:100%;z-index:99;background:rgba(0,0,0,0.05)"></div>`,
+);
+
+const shadowCovered = page(
+  'Shadow Covered Fixture',
+  `<h1 id="title">Shadow Covered Fixture</h1>
+   <my-covered></my-covered>
+   <div id="doc-overlay" onclick="window.__docOverlayClicks=(window.__docOverlayClicks||0)+1"
+        style="position:fixed;left:0;top:0;width:100%;height:100%;z-index:99;background:rgba(0,0,0,0.05)"></div>
+   <script>
+     class MyCovered extends HTMLElement {
+       constructor() {
+         super();
+         this.attachShadow({ mode: 'open' }).innerHTML = '<button id="sbtn">Shadow Covered</button>';
+         this.shadowRoot.getElementById('sbtn').onclick =
+           () => { window.__shadowClicks = (window.__shadowClicks || 0) + 1; };
+       }
+     }
+     customElements.define('my-covered', MyCovered);
+   </script>`,
+);
+
+const uploadText = page(
+  'Upload Text Fixture',
+  `<h1 id="title">Upload Text Fixture</h1>
+   <label id="upload-label" for="file">Choose file</label>
+   <input id="file" type="file"><div id="picked"></div>
+   <script>document.getElementById('file').addEventListener('change', (e) => {
+     document.getElementById('picked').textContent = e.target.files[0] ? e.target.files[0].name : '';
+   });</script>`,
+);
+
+// P1-1: structured selectors, expect, streams and console flood fixtures.
+const selectors = page(
+  'Selector Fixture',
+  `<h1 id="title">Selector Fixture</h1>
+   <button id="role-btn" role="button" onclick="document.getElementById('out').textContent='role-clicked'">Role</button>
+   <input id="labeled" aria-label="Username" placeholder="Enter name">
+   <button id="tested" data-testid="sign-in" onclick="document.getElementById('out').textContent='testid-clicked'">Sign in</button>
+   <label id="labelled-label" for="labeled">Username</label>
+   <div id="out">idle</div>`,
+);
+
+const expectPage = page(
+  'Expect Fixture',
+  `<h1 id="title">Expect Fixture</h1>
+   <div id="target">loading</div>
+   <input id="field" value="old">
+   <script>setTimeout(() => {
+     document.getElementById('target').textContent = 'ready';
+     document.getElementById('field').value = 'new';
+   }, 900);</script>`,
+);
+
+const streams = page(
+  'Streams Fixture',
+  `<h1 id="title">Streams Fixture</h1><div id="out">idle</div>
+   <script>
+     const ws = new WebSocket('ws://' + location.host + '/ws-stream');
+     ws.onopen = () => ws.send('ping');
+     ws.onmessage = (e) => { window.__wsMsg = e.data; document.getElementById('out').textContent = 'ws'; };
+     const es = new EventSource('/sse');
+     es.onmessage = (e) => { window.__sseMsg = e.data; };
+   </script>`,
+);
+
+const flood = page(
+  'Flood Fixture',
+  `<h1 id="title">Flood Fixture</h1><script>
+     for (let i = 0; i < 3500; i++) console.log('flood-' + i, { i });
+     window.__floodDone = true;
+   </script>`,
+);
+
+const frameInner = page(
+  'Frame Inner',
+  `<h1 id="frame-title">Frame Inner</h1>
+   <button id="frame-btn" onclick="document.body.dataset.clicked = 'true'">Frame Button</button>
+   <input id="frame-input" value="frame">`,
+);
+
+const veryTall = page(
+  'Very Tall Fixture',
+  `<div id="tall" style="height:22000px;background:linear-gradient(#fff,#000)"><h1 id="title">Very Tall Fixture</h1></div>`,
+);
+
 
 const redirect = page('Redirect Fixture', `<a id="go" href="/redirect">Redirect</a>`);
 
@@ -143,6 +256,32 @@ export async function startFixtureServer() {
         return send(res, 200, 'text/html; charset=utf-8', leave);
       case '/unicode':
         return send(res, 200, 'text/html; charset=utf-8', unicode);
+      case '/actionable':
+        return send(res, 200, 'text/html; charset=utf-8', actionable);
+      case '/covered':
+        return send(res, 200, 'text/html; charset=utf-8', covered);
+      case '/shadow-covered':
+        return send(res, 200, 'text/html; charset=utf-8', shadowCovered);
+      case '/upload-text':
+        return send(res, 200, 'text/html; charset=utf-8', uploadText);
+      case '/selectors':
+        return send(res, 200, 'text/html; charset=utf-8', selectors);
+      case '/expect':
+        return send(res, 200, 'text/html; charset=utf-8', expectPage);
+      case '/streams':
+        return send(res, 200, 'text/html; charset=utf-8', streams);
+      case '/flood':
+        return send(res, 200, 'text/html; charset=utf-8', flood);
+      case '/frame-inner':
+        return send(res, 200, 'text/html; charset=utf-8', frameInner);
+      case '/very-tall':
+        return send(res, 200, 'text/html; charset=utf-8', veryTall);
+      case '/sse':
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
+        res.write('data: sse-one\n\n');
+        setTimeout(() => res.write('data: sse-two\n\n'), 60);
+        setTimeout(() => res.end(), 200);
+        return;
       case '/slow-nav':
         return setTimeout(() => send(res, 200, 'text/html; charset=utf-8', page('Slow Nav', '<h1 id="title">Slow Nav</h1>')), 800);
       case '/redirect-page':
@@ -164,6 +303,47 @@ export async function startFixtureServer() {
         return send(res, 404, 'text/plain', 'not found');
     }
   });
+  // Minimal RFC6455 echo server for /ws-stream (no external dependency).
+  server.on('upgrade', (req, socket) => {
+    socket.on('error', () => {});
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname !== '/ws-stream') {
+      socket.destroy();
+      return;
+    }
+    const key = req.headers['sec-websocket-key'] || '';
+    const accept = crypto
+      .createHash('sha1')
+      .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+      .digest('base64');
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n' +
+        'Upgrade: websocket\r\nConnection: Upgrade\r\n' +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    const frame = (text) => {
+      const payload = Buffer.from(text, 'utf8');
+      const header = payload.length < 126
+        ? Buffer.from([0x81, payload.length])
+        : Buffer.from([0x81, 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);
+      socket.write(Buffer.concat([header, payload]));
+    };
+    frame('hello-ws');
+    socket.on('data', (data) => {
+      try {
+        // Unmask a single client text frame; enough for the fixture's "ping".
+        if (data.length < 6) return;
+        const len = data[1] & 0x7f;
+        const mask = data.subarray(2, 6);
+        const payload = Buffer.from(data.subarray(6, 6 + len));
+        for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
+        frame(`echo:${payload.toString('utf8')}`);
+      } catch {
+        /* ignore malformed client frames */
+      }
+    });
+  });
+  server.on('error', () => {});
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   return {

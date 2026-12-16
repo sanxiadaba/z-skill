@@ -47,16 +47,38 @@ def _rizin(args: list[str], timeout: int = 180) -> str:
 
 def _rizin_json(args: list[str], timeout: int = 180, allow_empty: bool = False):
     text = _rizin(args, timeout=timeout)
-    # rizin 偶尔会在 JSON 前后打日志：从后往前找第一个能解析的起点，别被日志里的 [ 骗了
     decoder = json.JSONDecoder()
-    for index in range(len(text)):
+    # rizin 偶尔会在 JSON 前后打日志：从后往前找候选起点，别被日志里的 [ 骗了。
+    # 累计解码工作量设上限（不是候选个数）：日志里就算有一堆 '['，也不会对每个
+    # 候选都扫一遍全文退化成 O(n²)。超预算/解析失败明确报错，绝不返回错类型。
+    budget = max(len(text) * 4, 1 << 16)
+    best = None
+    best_end = -1
+    index = len(text) - 1
+    while index >= 0 and budget > 0:
         if text[index] not in "[{":
+            index -= 1
             continue
         try:
-            value, _ = decoder.raw_decode(text, index)
-        except json.JSONDecodeError:
+            value, end = decoder.raw_decode(text, index)
+            work = end - index
+        except json.JSONDecodeError as exc:
+            # raw_decode 的 pos 是相对整段 text 的绝对位置
+            work = max(1, exc.pos - index)
+            index -= 1
+            budget -= work
             continue
-        return value
+        budget -= work
+        # 类型特定校验：pdj/aflj/isj/axtj 四个调用方都要 list。
+        # 从后扫描可能先命中对象内部；只凭"非空"放行会把 dict 交出去，
+        # cli 里 row["offset"] 就会崩。空数组只在 allow_empty 时接受。
+        if isinstance(value, list) and (allow_empty or value) and end > best_end:
+            best, best_end = value, end
+            if not text[end:].strip():
+                break  # 已经吃到文本末尾，这就是完整输出
+        index -= 1
+    if best is not None:
+        return best
     if allow_empty:
         return []
     raise ReError(

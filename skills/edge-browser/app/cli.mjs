@@ -4,7 +4,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -13,8 +12,6 @@ const BRIDGE = path.join(__dirname, 'bridge.mjs');
 const HOME = os.homedir();
 const DATA_DIR = process.env.DSH_EDGE_DATA || path.join(HOME, '.dsh', 'browser');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
-const EXT_DIR = path.join(DATA_DIR, 'extension');
-const EXT_TOKEN_FILE = path.join(DATA_DIR, 'extension-token');
 const DEFAULT_PORT = Number(process.env.DSH_EDGE_BRIDGE_PORT || 9333);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -39,6 +36,7 @@ const BOOL_FLAGS = new Set([
   'help',
   'verbose',
   'force',
+  'allow-covered',
   'submit',
   'inner',
   'landscape',
@@ -50,7 +48,6 @@ const BOOL_FLAGS = new Set([
   'fullscreen',
   'normal',
   'live',
-  'no-shortcuts',
 ]);
 
 function parseArgs(argv) {
@@ -153,10 +150,11 @@ async function rawCall(state, pathname, body = {}, timeout = 180000) {
 }
 
 async function call(pathname, body = {}, flags = {}) {
-  if (flags.live && !pathname.startsWith('/ext') && pathname !== '/ensure' && pathname !== '/shutdown') {
+  if (flags.live && pathname !== '/ensure' && pathname !== '/shutdown') {
     body.live = true;
-    if (flags.browser) body.browser = String(flags.browser);
   }
+  const session = flags.session || process.env.DSH_EDGE_SESSION;
+  if (session) body.session = String(session);
   const state = await ensureBridge();
   return rawCall(state, pathname, body, Number(flags.timeout || 180000));
 }
@@ -180,6 +178,15 @@ function fmtTime(at) {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(
     d.getSeconds(),
   ).padStart(2, '0')}.${String(d.getMilliseconds()).padStart(3, '0')}`;
+}
+
+// A positional `e12` is a snapshot ref; anything else is a selector.
+function targetArg(positional, named) {
+  const raw = positional ?? named;
+  if (raw !== undefined && raw !== null && raw !== '' && /^e[1-9]\d*$/.test(String(raw))) {
+    return { uid: String(raw) };
+  }
+  return { selector: raw };
 }
 
 function printTabs(tabs) {
@@ -242,124 +249,6 @@ function pidIsBridge(pid) {
   }
 }
 
-function edgeExecutable() {
-  const candidates = [
-    process.env.DSH_EDGE_PATH,
-    process.env['ProgramFiles(x86)'] && path.join(process.env['ProgramFiles(x86)'], 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-    process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-  ].filter(Boolean);
-  return candidates.find((candidate) => fs.existsSync(candidate)) || 'msedge.exe';
-}
-
-function extensionArgs() {
-  return [
-    '--enable-developer-mode',
-    `--load-extension=${EXT_DIR}`,
-    '--restore-last-session',
-  ];
-}
-
-function closeAllEdge() {
-  try {
-    execFileSync(
-      'powershell.exe',
-      ['-NoProfile', '-Command', 'Stop-Process -Name msedge -Force -ErrorAction SilentlyContinue'],
-      { stdio: 'ignore', windowsHide: true, timeout: 15000 },
-    );
-  } catch {
-    /* ignore */
-  }
-}
-
-function launchEdgeWithExtension() {
-  const edge = edgeExecutable();
-  spawn(edge, extensionArgs(), { detached: true, stdio: 'ignore', windowsHide: false }).unref();
-}
-
-function patchEdgeShortcuts() {
-  const script = `
-$ErrorActionPreference = 'SilentlyContinue'
-$ext = ${JSON.stringify(EXT_DIR)}
-$flags = '--enable-developer-mode --load-extension="' + $ext + '" --restore-last-session'
-$dirs = @(
-  (Join-Path $env:APPDATA 'Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar'),
-  (Join-Path $env:USERPROFILE 'Desktop'),
-  (Join-Path $env:PUBLIC 'Desktop'),
-  (Join-Path $env:ProgramData 'Microsoft\\Windows\\Start Menu\\Programs'),
-  (Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs')
-)
-$backup = '${path.join(DATA_DIR, 'backup', 'shortcuts').replace(/\\/g, '\\\\')}'
-New-Item -ItemType Directory -Force -Path $backup | Out-Null
-$ws = New-Object -ComObject WScript.Shell
-$changed = @()
-foreach ($dir in $dirs) {
-  if (-not (Test-Path $dir)) { continue }
-  Get-ChildItem -Path $dir -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-    $s = $ws.CreateShortcut($_.FullName)
-    if ($s.TargetPath -like '*msedge.exe') {
-      if ($s.Arguments -notlike '*--load-extension*') {
-        Copy-Item $_.FullName (Join-Path $backup $_.Name) -Force
-        $s.Arguments = (($s.Arguments + ' ' + $flags).Trim())
-        $s.Save()
-        $changed += $_.FullName
-      }
-    }
-  }
-}
-$changed | ConvertTo-Json -Compress
-`;
-  try {
-    const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', script], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 30000,
-    }).trim();
-    return out ? JSON.parse(out) : [];
-  } catch {
-    return [];
-  }
-}
-
-async function waitForExtension(timeout = 45000) {
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    const data = await call('/live/status', {}, {});
-    const online = (data.clients || []).filter((client) => client.connected);
-    if (online.length) return data;
-    await sleep(1000);
-  }
-  return null;
-}
-
-function ensureExtension() {
-  fs.mkdirSync(EXT_DIR, { recursive: true });
-  let token = '';
-  try {
-    token = fs.readFileSync(EXT_TOKEN_FILE, 'utf8').trim();
-  } catch {
-    /* create below */
-  }
-  if (!token) {
-    token = crypto.randomBytes(24).toString('hex');
-    fs.writeFileSync(EXT_TOKEN_FILE, token);
-  }
-  for (const file of ['manifest.json', 'background.js']) {
-    const dest = path.join(EXT_DIR, file);
-    if (!fs.existsSync(dest)) {
-      const source = path.join(__dirname, 'extension-template', file);
-      if (fs.existsSync(source)) fs.copyFileSync(source, dest);
-    }
-  }
-  const config = `// Generated by dshedge. Do not share this file.\nself.DSH_CONFIG = ${JSON.stringify(
-    { bridge: `http://127.0.0.1:${DEFAULT_PORT}`, token },
-    null,
-    2,
-  )};\n`;
-  fs.writeFileSync(path.join(EXT_DIR, 'config.js'), config);
-  return { token, dir: EXT_DIR };
-}
-
 const help = `dshedge — control the user's Microsoft Edge over CDP
 
 USAGE
@@ -398,20 +287,21 @@ PAGE
                                  --frame <id|url> evaluates inside an iframe
   text [selector]                Visible text of the page or element
   html [selector]                HTML of the page or element
-  snapshot                       Accessibility tree of the page
+  snapshot [eN]                  Accessibility tree with [uid=eN] refs; or resolve a ref
   shot [path] [--full] [--format png|jpeg] [--quality n] [--selector sel]
                                  Screenshot (default: ~/.dsh/browser/screenshots)
   pdf [path]                     Save the page as PDF
   devtools [tab] [--open]        URL of the DevTools frontend for a tab
 
 INPUT
-  click <selector>               Real mouse click (also --x/--y)
-  type <selector> <text>         Focus and type (--clear, --submit, --delay)
+  click <selector|eN>            Auto-wait + actionable click (also --x/--y)
+                                 --force = JS el.click(); --allow-covered = coordinate
+  type <selector|eN> <text>      Focus and type (--clear, --submit, --delay)
   press <keys>                   Key combo, e.g. "Control+a", "Enter", "Shift+Tab"
-  hover <selector>               Move the mouse to an element
+  hover <selector|eN>            Move the mouse to an element
   scroll [--dy 600]              Wheel scroll (also --selector)
-  wait <selector> | --fn <js>    Wait until an element or predicate is truthy
-  upload <selector> <file...>    Set files on a file input
+  wait <selector|eN> | --fn <js> Wait until an element or predicate is truthy
+  upload <selector> <file...>    Set files on a file input (--frame for iframes)
 
 DEBUG
   console [--clear] [--level]    Captured console/exception/log entries
@@ -423,14 +313,17 @@ DEBUG
   storage [--area session] [--get k|--set k=v|--remove k|--clear]
   dialog [--accept|--dismiss]    Handle a pending JavaScript dialog
   dialog-policy <policy>         accept | dismiss | manual (default: dismiss)
+  dialog-policy [--beforeunload auto-accept|manual]   Query/set beforeunload policy
   emulate [--offline] [--latency ms] [--width px --height px] [--reset]
   downloads                      List downloads
 
 COMMON FLAGS
   --tab <id|url-substring|index|active>      Target tab
+  --session <id>                              Per-client active-tab memory (soft isolation)
   --frame <id|url-substring>                 iframe for eval/text/html/wait
+  --timeout <ms>                             Actionability / request timeout
+  --allow-covered                            Coordinate action ignoring overlays
   --json                                     Machine-readable output
-  --timeout <ms>                             Request timeout
 
 EXAMPLES
   dshedge start https://example.com
@@ -450,7 +343,7 @@ async function main() {
   if (cmd === 'live') {
     const sub = (pos.shift() || '').toLowerCase();
     if (!sub) throw new Error('live needs a subcommand: ensure, status, tabs, eval, click, ...');
-    if (sub === 'install' || sub === 'ensure' || sub === 'auto-install') {
+    if (sub === 'ensure') {
       cmd = 'live-ensure';
     } else if (sub === 'restart') {
       cmd = 'live-restart';
@@ -557,17 +450,6 @@ async function main() {
       return;
     }
 
-    case 'live-wait': {
-      const data = await call('/live/ensure', {}, flags);
-      const tabs = await call('/tabs', { live: true }, flags);
-      emit(flags, { ...data, tabs: tabs.tabs }, (d) => {
-        process.stdout.write(`daily Edge: connected  cdp=127.0.0.1:${d.cdpPort}\n`);
-        printTabs(d.tabs);
-      });
-      return;
-    }
-
-    case 'live-auto-install':
     case 'live-ensure': {
       if (!flags.json) process.stdout.write('ensuring the daily Edge profile has CDP...\n');
       const data = await call('/live/ensure', {}, flags);
@@ -743,15 +625,20 @@ async function main() {
     }
 
     case 'click': {
+      const actionTimeout = Number(flags.timeout || 5000);
+      const target = targetArg(pos[0], flags.selector ?? flags.uid);
       const data = await call('/click', {
         tab: flags.tab,
-        selector: pos[0] || flags.selector,
+        ...target,
+        frame: flags.frame,
         x: flags.x !== undefined ? Number(flags.x) : undefined,
         y: flags.y !== undefined ? Number(flags.y) : undefined,
         button: flags.button || 'left',
         count: flags.count ? Number(flags.count) : 1,
         force: Boolean(flags.force),
-      }, flags);
+        allowCovered: Boolean(flags['allow-covered']),
+        timeout: actionTimeout,
+      }, { ...flags, timeout: actionTimeout + 5000 });
       emit(flags, data, (d) => {
         process.stdout.write(`clicked ${d.element ? `${d.element.tag} "${clip(d.element.text, 60)}"` : `${d.x},${d.y}`}\n`);
         if (d.dialogPending) process.stdout.write('a JavaScript dialog is open; handle it with "dshedge dialog"\n');
@@ -761,18 +648,23 @@ async function main() {
     }
 
     case 'type': {
-      const selector = flags.selector ?? pos[0];
-      let text = flags.text ?? (flags.selector ? pos.join(' ') : pos.slice(1).join(' '));
+      const actionTimeout = Number(flags.timeout || 5000);
+      const explicit = flags.selector ?? flags.uid;
+      const target = targetArg(explicit ?? pos[0]);
+      let text = flags.text ?? pos.slice(explicit ? 0 : 1).join(' ');
       if (typeof text !== 'string') text = String(text ?? '');
-      if (!selector) throw new Error('type needs a selector, or --selector with --text');
+      if (!target.selector && !target.uid) throw new Error('type needs a selector, or --selector with --text');
       const data = await call('/type', {
         tab: flags.tab,
-        selector,
+        ...target,
+        frame: flags.frame,
         text,
         clear: Boolean(flags.clear),
         submit: Boolean(flags.submit),
         delay: flags.delay ? Number(flags.delay) : 0,
-      }, flags);
+        allowCovered: Boolean(flags['allow-covered']),
+        timeout: actionTimeout,
+      }, { ...flags, timeout: actionTimeout + 5000 });
       emit(flags, data, (d) => process.stdout.write(`typed ${d.length} characters\n`));
       return;
     }
@@ -787,8 +679,18 @@ async function main() {
     }
 
     case 'hover': {
-      if (!pos[0] && !flags.selector) throw new Error('hover needs a selector');
-      const data = await call('/hover', { tab: flags.tab, selector: pos[0] || flags.selector }, flags);
+      const actionTimeout = Number(flags.timeout || 5000);
+      const target = targetArg(pos[0], flags.selector ?? flags.uid);
+      if (!target.selector && !target.uid && flags.x === undefined) throw new Error('hover needs a selector');
+      const data = await call('/hover', {
+        tab: flags.tab,
+        ...target,
+        frame: flags.frame,
+        x: flags.x !== undefined ? Number(flags.x) : undefined,
+        y: flags.y !== undefined ? Number(flags.y) : undefined,
+        allowCovered: Boolean(flags['allow-covered']),
+        timeout: actionTimeout,
+      }, { ...flags, timeout: actionTimeout + 5000 });
       emit(flags, data, () => process.stdout.write('hovered\n'));
       return;
     }
@@ -797,6 +699,7 @@ async function main() {
       const data = await call('/scroll', {
         tab: flags.tab,
         selector: flags.selector,
+        frame: flags.frame,
         x: flags.x !== undefined ? Number(flags.x) : undefined,
         y: flags.y !== undefined ? Number(flags.y) : undefined,
         deltaX: Number(flags.dx || 0),
@@ -807,18 +710,37 @@ async function main() {
     }
 
     case 'wait': {
-      const selector = pos[0] || flags.selector;
+      const target = targetArg(pos[0], flags.selector ?? flags.uid);
       const fn = flags.fn;
-      if (!selector && !fn) throw new Error('wait needs a selector or --fn');
+      if (!target.selector && !target.uid && !fn) throw new Error('wait needs a selector or --fn');
       const waitTimeout = Number(flags.timeout || 20000);
       const data = await call('/wait', {
         tab: flags.tab,
-        selector,
+        ...target,
         fn,
         frame: flags.frame,
         timeout: waitTimeout,
       }, { ...flags, timeout: waitTimeout + 5000 });
       emit(flags, data, () => process.stdout.write('ready\n'));
+      return;
+    }
+
+    case 'expect': {
+      const target = targetArg(pos[0], flags.selector ?? flags.uid);
+      if (!target.selector && !target.uid) throw new Error('expect needs a selector or uid');
+      const expectTimeout = Number(flags.timeout || 5000);
+      const data = await call('/expect', {
+        tab: flags.tab,
+        ...target,
+        text: flags.text,
+        value: flags.value,
+        visible: Boolean(flags.visible),
+        frame: flags.frame,
+        timeout: expectTimeout,
+      }, { ...flags, timeout: expectTimeout + 5000 });
+      emit(flags, data, (d) =>
+        process.stdout.write(`ok ${d.target}: text="${String(d.text ?? '').slice(0, 120)}" value="${String(d.value ?? '')}"\n`),
+      );
       return;
     }
 
@@ -841,8 +763,15 @@ async function main() {
 
     case 'snapshot':
     case 'snap': {
-      const data = await call('/snapshot', { tab: flags.tab }, flags);
+      const uid = flags.uid ?? (pos[0] && /^e[1-9]\d*$/.test(String(pos[0])) ? String(pos[0]) : undefined);
+      const data = await call('/snapshot', { tab: flags.tab, uid }, flags);
       emit(flags, data, (d) => {
+        if (uid) {
+          process.stdout.write(
+            `${d.uid} -> ${d.element ? `${d.element.tag}#${d.element.id || '(no id)'} "${clip(d.element.text, 60)}"` : '(not found)'} (generation ${d.generation})\n`,
+          );
+          return;
+        }
         process.stdout.write(`${d.title || ''} — ${d.url}\n${d.text}\n`);
       });
       return;
@@ -860,7 +789,9 @@ async function main() {
         for (const e of d.entries) {
           process.stdout.write(`[${fmtTime(e.at)}] ${String(e.level).toUpperCase().padEnd(9)} ${e.text}\n`);
         }
-        process.stdout.write(`(${d.count} entries)\n`);
+        process.stdout.write(
+          `(${d.count} entries, cap ${d.cappedAt ?? '?'}, ${d.dropped ?? 0} dropped)\n`,
+        );
       });
       return;
     }
@@ -881,7 +812,9 @@ async function main() {
             `${String(status).padEnd(4)} ${String(e.method || '').padEnd(6)} ${String(e.resourceType || '').padEnd(10)} ${size.padEnd(6)} ${clip(e.url, 150)}\n`,
           );
         }
-        process.stdout.write(`(${d.count} requests)\n`);
+        process.stdout.write(
+          `(${d.count} requests, cap ${d.cappedAt ?? '?'}, ${d.dropped ?? 0} dropped)\n`,
+        );
       });
       return;
     }
@@ -962,7 +895,12 @@ async function main() {
       if (!pos[0]) throw new Error('upload needs a selector');
       const files = flags.file ? (Array.isArray(flags.file) ? flags.file : [flags.file]) : pos.slice(1);
       if (!files.length) throw new Error('upload needs at least one file');
-      const data = await call('/upload', { tab: flags.tab, selector: pos[0], files: files.map((f) => path.resolve(f)) }, flags);
+      const data = await call('/upload', {
+        tab: flags.tab,
+        selector: pos[0],
+        frame: flags.frame,
+        files: files.map((f) => path.resolve(f)),
+      }, flags);
       emit(flags, data, (d) => process.stdout.write(`uploaded ${d.files.length} file(s)\n`));
       return;
     }
@@ -984,6 +922,7 @@ async function main() {
         accept: Boolean(flags.accept),
         promptText: flags.text || flags.prompt,
         policy: flags.policy,
+        peek: Boolean(flags.peek),
       }, flags);
       emit(flags, data, (d) => process.stdout.write(d.dialog ? `${d.dialog.type}: ${d.dialog.message}\n` : 'no dialog\n'));
       return;
@@ -991,9 +930,22 @@ async function main() {
 
     case 'dialog-policy': {
       const policy = pos[0];
-      if (!policy) throw new Error('dialog-policy needs accept, dismiss or manual');
-      const data = await call('/dialog/policy', { tab: flags.tab, policy }, flags);
-      emit(flags, data, (d) => process.stdout.write(`dialog policy: ${d.policy}\n`));
+      if (!policy && flags.beforeunload === undefined) {
+        // Query mode: print the current policies without changing them.
+        const data = await call('/dialog/policy', { tab: flags.tab }, flags);
+        emit(flags, data, (d) =>
+          process.stdout.write(`dialog policy: ${d.policy}; beforeunload: ${d.beforeunloadPolicy}\n`),
+        );
+        return;
+      }
+      const data = await call('/dialog/policy', {
+        tab: flags.tab,
+        policy,
+        beforeunloadPolicy: flags.beforeunload,
+      }, flags);
+      emit(flags, data, (d) =>
+        process.stdout.write(`dialog policy: ${d.policy}; beforeunload: ${d.beforeunloadPolicy}\n`),
+      );
       return;
     }
 
@@ -1048,6 +1000,39 @@ async function main() {
         }
         const where = d.managed ? `in ${d.directory}` : '(daily profile, no private download directory)';
         process.stdout.write(`(${d.downloads.length}) ${where}\n`);
+      });
+      return;
+    }
+
+    case 'trace': {
+      const action = (pos[0] || 'show').toLowerCase();
+      if (action === 'start') {
+        const data = await call('/trace/start', {}, flags);
+        emit(flags, data, (d) => process.stdout.write(`trace started ${d.startedAt}\n`));
+        return;
+      }
+      if (action === 'stop') {
+        const data = await call('/trace/stop', {}, flags);
+        emit(flags, data, (d) => {
+          const s = d.summary;
+          process.stdout.write(
+            `trace ${d.json}\nhtml ${d.html}\n${s.actionCount} actions, ${s.consoleCount} console, ${s.networkCount} network, ${s.errorCount} errors, ${s.traceEventCount} CDP events\n`,
+          );
+        });
+        return;
+      }
+      const data = await call('/trace/show', { file: pos[1] || flags.file }, flags);
+      emit(flags, data, (d) => {
+        if (!d.summary) {
+          for (const t of d.traces || []) process.stdout.write(`${t.name}\n`);
+          if (!(d.traces || []).length) process.stdout.write('(no traces)\n');
+          return;
+        }
+        const s = d.summary;
+        process.stdout.write(
+          `${d.file}\nhtml ${d.html}\n${s.actionCount} actions, ${s.consoleCount} console, ${s.networkCount} network, ${s.errorCount} errors\n`,
+        );
+        for (const a of d.actions || []) process.stdout.write(`  ${a.at} ${a.path} ${a.ms}ms ${a.ok ? 'ok' : 'ERROR'}\n`);
       });
       return;
     }

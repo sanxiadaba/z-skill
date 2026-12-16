@@ -50,6 +50,7 @@ pub const COMMANDS: &[CmdSpec] = &[
     cmd("collapse", true),
     cmd("scrollitem", true),
     cmd("scrollinto", true),
+    cmd("realize", true),
     cmd("scroll", true),
     cmd("wheel", true),
     cmd("drag", true),

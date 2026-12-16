@@ -5,6 +5,7 @@ from pathlib import Path
 from . import hexfile
 from .detect import sniff
 from .errors import ReError
+from .fread import read_limited
 from .image import Image, Segment
 
 TEXT_KINDS = ("ihex", "srec")
@@ -12,7 +13,8 @@ TEXT_KINDS = ("ihex", "srec")
 
 def _decode(path) -> str:
     """HEX/S-record 是文本：先按 UTF-8（去 BOM）读，坏了再退回 latin-1。"""
-    raw = Path(path).read_bytes()
+    # 固件解析要整份文本（豁免截断）；有界读入只挡 OOM，不改解析语义
+    raw = read_limited(path)
     try:
         return raw.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -39,5 +41,6 @@ def load(path, base: int | None = None) -> Image:
             f"{path.name} 不是 HEX/S-record，裸二进制必须给加载地址",
             hint="加 --base 0x08000000",
         )
-    data = path.read_bytes()
+    # 裸 bin 固件要整份字节装进 Image（豁免截断）；有界读入只挡 OOM
+    data = read_limited(path)
     return Image([Segment(base, data)])
