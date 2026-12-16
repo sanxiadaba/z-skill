@@ -1,0 +1,33 @@
+name: skill-check
+
+on:
+  push:
+    paths:
+      - 'rules/**'
+      - 'skills/**'
+      - 'scripts/**'
+      - 'install.ps1'
+      - 'uninstall.ps1'
+      - 'README.md'
+      - '.github/workflows/skill-check.yml'
+  pull_request:
+    paths:
+      - 'rules/**'
+      - 'skills/**'
+      - 'scripts/**'
+      - 'install.ps1'
+      - 'uninstall.ps1'
+      - 'README.md'
+      - '.github/workflows/skill-check.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  doctor:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Repository doctor
+        shell: pwsh
+        run: ./scripts/doctor.ps1

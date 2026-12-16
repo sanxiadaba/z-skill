@@ -1,0 +1,17 @@
+# runtime / local only
+.venv/
+**/.venv/
+__pycache__/
+**/__pycache__/
+.pytest_cache/
+**/.pytest_cache/
+node_modules/
+**/node_modules/
+target/
+**/target/
+skills/desktop/desk.exe
+*.log
+*.tmp
+
+# task state is never committed
+.dsh/state.md
