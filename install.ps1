@@ -9,7 +9,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = $PSScriptRoot
-$skillNames = @('work', 'desktop', 're', 'edge-browser')
+. (Join-Path $repoRoot 'scripts\zskill-common.ps1')
+$skillNames = Get-SkillNames -RepoRoot $repoRoot
 $dshHome = Join-Path $env:USERPROFILE '.dsh'
 $skillsRoot = Join-Path $dshHome 'skills'
 $agentsPath = Join-Path $dshHome 'AGENTS.md'
@@ -28,19 +29,6 @@ function Get-LinkTarget {
     if ($item.LinkType -notin @('Junction', 'SymbolicLink')) { return $null }
     $target = @($item.Target) | Where-Object { $_ } | Select-Object -First 1
     return $target
-}
-
-function Normalize-Path {
-    param([string]$Path)
-    if (-not $Path) { return $null }
-    try { return [IO.Path]::GetFullPath($Path).TrimEnd('\', '/') }
-    catch { return $Path.TrimEnd('\', '/') }
-}
-
-function Test-SamePath {
-    param([string]$A, [string]$B)
-    if (-not $A -or -not $B) { return $false }
-    return ([string]::Equals((Normalize-Path $A), (Normalize-Path $B), [StringComparison]::OrdinalIgnoreCase))
 }
 
 function Remove-Link {

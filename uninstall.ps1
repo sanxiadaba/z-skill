@@ -6,7 +6,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = $PSScriptRoot
-$skillNames = @('work', 'desktop', 're', 'edge-browser')
+. (Join-Path $repoRoot 'scripts\zskill-common.ps1')
+$skillNames = Get-SkillNames -RepoRoot $repoRoot
 $dshHome = Join-Path $env:USERPROFILE '.dsh'
 $skillsRoot = Join-Path $dshHome 'skills'
 $agentsPath = Join-Path $dshHome 'AGENTS.md'
@@ -14,14 +15,6 @@ $rulesPath = Join-Path $repoRoot 'rules\AGENTS.md'
 $browserApp = Join-Path (Join-Path $dshHome 'browser') 'app'
 $browserAppSrc = Join-Path $repoRoot 'skills\edge-browser\app'
 
-function Normalize-Path([string]$Path) {
-    if (-not $Path) { return $null }
-    try { return [IO.Path]::GetFullPath($Path).TrimEnd('\', '/') } catch { return $Path.TrimEnd('\', '/') }
-}
-function Test-SamePath([string]$A, [string]$B) {
-    if (-not $A -or -not $B) { return $false }
-    return [string]::Equals((Normalize-Path $A), (Normalize-Path $B), [StringComparison]::OrdinalIgnoreCase)
-}
 function Remove-ManagedLink([string]$Path, [string]$ExpectedSource, [string]$Label) {
     if (-not (Test-Path -LiteralPath $Path)) { return }
     $item = Get-Item -LiteralPath $Path -Force

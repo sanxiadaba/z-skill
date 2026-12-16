@@ -7,64 +7,24 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
+. (Join-Path $PSScriptRoot 'zskill-common.ps1')
 $errors = @()
 $warnings = @()
 
 function Add-Error([string]$Message) { $script:errors += $Message }
 function Add-Warning([string]$Message) { $script:warnings += $Message }
 
-function Get-Frontmatter {
-    param([string]$Path)
-    $lines = Get-Content -LiteralPath $Path -Encoding UTF8
-    if ($lines.Count -lt 3 -or $lines[0].Trim() -ne '---') { throw 'missing frontmatter opening ---' }
-    $end = -1
-    for ($i = 1; $i -lt $lines.Count; $i++) {
-        if ($lines[$i].Trim() -eq '---') { $end = $i; break }
-    }
-    if ($end -lt 0) { throw 'missing frontmatter closing ---' }
-    $name = $null
-    $desc = $null
-    $descLines = @()
-    $collectDesc = $false
-    for ($i = 1; $i -lt $end; $i++) {
-        $line = $lines[$i]
-        if ($collectDesc) {
-            if ($line -match '^\s+(.*)$') { $descLines += $Matches[1].Trim(); continue }
-            if ($line.Trim() -eq '') { continue }
-            $collectDesc = $false
-        }
-        if ($line -match '^name:\s*(.+?)\s*$') {
-            $name = $Matches[1].Trim('"', "'")
-        }
-        elseif ($line -match '^description:\s*(.*)$') {
-            $rest = $Matches[1].Trim()
-            if ($rest -match '^[>|][+-]?$') {
-                $collectDesc = $true
-                $descLines = @()
-            }
-            else {
-                $desc = $rest.Trim('"', "'")
-            }
-        }
-    }
-    if ($collectDesc) { $desc = ($descLines -join ' ').Trim() }
-    return [pscustomobject]@{ Name = $name; Description = $desc }
-}
-
 $required = @(
     'rules\AGENTS.md',
     'install.ps1',
     'uninstall.ps1',
     'scripts\doctor.ps1',
-    'skills\work\SKILL.md',
+    'scripts\zskill-common.ps1',
     'skills\work\references\routing.md',
     'skills\work\references\delivery.md',
     'skills\work\references\clarify.md',
     'skills\work\templates\state.md',
-    'skills\work\templates\project-AGENTS.md',
-    'skills\desktop\SKILL.md',
-    'skills\re\SKILL.md',
-    'skills\edge-browser\SKILL.md'
+    'skills\work\templates\project-AGENTS.md'
 )
 foreach ($rel in $required) {
     $p = Join-Path $RepoRoot $rel
@@ -79,13 +39,17 @@ if (Test-Path -LiteralPath $rules) {
     if ($lineCount -gt 30) { Add-Error "rules/AGENTS.md is $lineCount lines (>30); keep the always-on layer short" }
 }
 
-$skillDirs = Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'skills') -Directory -ErrorAction SilentlyContinue
+# 每个 skills/ 下的目录都是技能，必须有 SKILL.md；清单完全由文件系统派生。
+$allSkillDirs = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'skills') -Directory -ErrorAction SilentlyContinue)
+foreach ($dir in $allSkillDirs) {
+    if (-not (Test-Path -LiteralPath (Join-Path $dir.FullName 'SKILL.md'))) {
+        Add-Error "missing SKILL.md in skill directory: skills/$($dir.Name)"
+    }
+}
+
+$skillDirs = Get-SkillDirs -RepoRoot $RepoRoot
 foreach ($dir in $skillDirs) {
     $skillFile = Join-Path $dir.FullName 'SKILL.md'
-    if (-not (Test-Path -LiteralPath $skillFile)) {
-        if ($dir.Name -in @('work', 'desktop', 're', 'edge-browser')) { Add-Error "missing SKILL.md: skills/$($dir.Name)" }
-        continue
-    }
     try {
         $fm = Get-Frontmatter $skillFile
         if (-not $fm.Name) { Add-Error "missing frontmatter name: skills/$($dir.Name)/SKILL.md" }

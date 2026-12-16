@@ -38,9 +38,9 @@ if (-not (Test-Path $desk)) { throw "desk.exe 不存在：在 $base 运行 build
 
 会弹一次 UAC，子进程的结果原样带回。长期使用请直接以管理员身份启动 DSH / 终端。
 
-每个命令输出一个 JSON 信封：`{"ok":true,"command":"...","elapsed_ms":31,"data":{...}}`，
-失败时是 `{"ok":false,"error":{"code":"...","message":"...","retry":"safe|unsafe"}}`。
-用 `| ConvertFrom-Json` 解析，**不要**用返回文字去猜。
+每个命令输出一个 JSON 信封。完整字段与示例以本技能 `README.md` 的「每个命令输出一个 JSON」
+一节为准（权威定义在 `src/main.rs`），此处不重复 schema 以免漂移。
+用 `| ConvertFrom-Json` 解析，**不要**用返回文字去猜；失败信封的 `error.retry` 标明 safe/unsafe。
 
 ## 必须遵守的三条
 
