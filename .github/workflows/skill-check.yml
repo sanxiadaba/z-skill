@@ -9,6 +9,8 @@ on:
       - 'install.ps1'
       - 'uninstall.ps1'
       - 'README.md'
+      - 'THIRD_PARTY_NOTICES.md'
+      - 'COMPARISON.md'
       - '.github/workflows/skill-check.yml'
   pull_request:
     paths:
@@ -18,6 +20,8 @@ on:
       - 'install.ps1'
       - 'uninstall.ps1'
       - 'README.md'
+      - 'THIRD_PARTY_NOTICES.md'
+      - 'COMPARISON.md'
       - '.github/workflows/skill-check.yml'
 
 permissions:

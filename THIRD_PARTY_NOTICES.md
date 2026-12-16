@@ -2,7 +2,7 @@
 
 ## grilling / grill-me
 
-`skills/work/references/clarify.md` is adapted from Matt Pocock's `grilling` skill (https://github.com/mattpocock/skills), via the zh-CN adaptation (https://github.com/vinvcn/mattpocock-skills-zh-CN), licensed under the MIT License.
+The clarification guidance in `skills/work/SKILL.md` is adapted from Matt Pocock's `grilling` skill (https://github.com/mattpocock/skills), via the zh-CN adaptation (https://github.com/vinvcn/mattpocock-skills-zh-CN), licensed under the MIT License.
 
 MIT License
 

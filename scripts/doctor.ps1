@@ -20,11 +20,6 @@ $required = @(
     'uninstall.ps1',
     'scripts\doctor.ps1',
     'scripts\zskill-common.ps1',
-    'skills\work\references\routing.md',
-    'skills\work\references\delivery.md',
-    'skills\work\references\clarify.md',
-    'skills\work\references\review.md',
-    'skills\work\references\reasoning.md',
     'skills\work\templates\state.md',
     'skills\work\templates\project-AGENTS.md'
 )
@@ -38,7 +33,7 @@ if (Test-Path -LiteralPath $rules) {
     $bytes = (Get-Item -LiteralPath $rules).Length
     $lineCount = (Get-Content -LiteralPath $rules -Encoding UTF8 | Measure-Object -Line).Lines
     if ($bytes -gt 4096 -or $lineCount -gt 60) {
-        Add-Warning "rules/AGENTS.md is $bytes bytes / $lineCount lines; keep the always-on layer short and move details to work references (not a hard failure)"
+        Add-Warning "rules/AGENTS.md is $bytes bytes / $lineCount lines; keep the always-on layer short and move details into work SKILL.md (not a hard failure)"
     }
 }
 
