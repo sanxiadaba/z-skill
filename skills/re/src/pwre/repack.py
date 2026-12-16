@@ -682,6 +682,15 @@ def gen_key(
     }
 
 
+def _normalize_sha256(value: str) -> str:
+    """apksigner 不同版本/平台上 SHA-256 的呈现可能带分隔符或附加说明；只保留 64 位 hex。"""
+    value = re.sub(r"\x1b\[[0-9;]*m", "", value)
+    match = re.search(r"(?i)(?:[0-9a-f]{2}[\s:.-]?){31}[0-9a-f]{2}", value)
+    if match:
+        return re.sub(r"[^0-9a-fA-F]", "", match.group(0)).lower()
+    return value.strip()
+
+
 def verify(apk: Path) -> dict:
     """apksigner verify --print-certs：返回是否通过、生效的签名方案和证书。"""
     apk = Path(apk)
@@ -712,7 +721,7 @@ def verify(apk: Path) -> dict:
         if not dn and "certificate dn:" in lowered:
             dn = line.split(":", 1)[1].strip()
         if not sha256 and "certificate sha-256 digest:" in lowered:
-            sha256 = line.split(":", 1)[1].strip()
+            sha256 = _normalize_sha256(line.split(":", 1)[1])
 
     return {
         "ok": result.returncode == 0 and "does not verify" not in text.lower(),

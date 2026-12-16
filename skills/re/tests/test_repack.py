@@ -337,5 +337,16 @@ class SignIntegrationTests(unittest.TestCase):
             self.assertEqual(len(checked["sha256"]), 64)
 
 
+class VerifyParseTests(unittest.TestCase):
+    def test_sha256_accepts_contiguous_hex_with_suffix(self):
+        digest = "0123456789abcdef" * 4
+        self.assertEqual(repack._normalize_sha256(f" {digest} (SHA-256)"), digest)
+
+    def test_sha256_accepts_colon_separated_hex(self):
+        digest = "0123456789ABCDEF" * 4
+        spaced = ":".join(digest[i:i + 2] for i in range(0, len(digest), 2))
+        self.assertEqual(repack._normalize_sha256(f" {spaced}"), digest.lower())
+
+
 if __name__ == "__main__":
     unittest.main()
