@@ -81,9 +81,12 @@ class EmulateTests(unittest.TestCase):
         path = self._code(b"\xb8\x2a\x00\x00\x00\xc3")
         env = dict(os.environ)
         env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+        # 中文 Windows 上 text=True 会用系统 locale（GBK）解码；子进程 stderr 的
+        # Unicorn 噪音字节可能不是合法 GBK，导致 stdout 读取失败。显式 UTF-8+replace。
         done = subprocess.run([sys.executable, "-m", "pwre", "emu", str(path),
                                "--arch", "x64", "--steps", "10", "--json"],
-                              capture_output=True, text=True, env=env)
+                              capture_output=True, text=True, env=env,
+                              encoding="utf-8", errors="replace")
         self.assertEqual(done.returncode, 0, done.stderr)
         import json
         payload = json.loads(done.stdout)
