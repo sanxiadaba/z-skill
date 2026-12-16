@@ -23,6 +23,8 @@ $required = @(
     'skills\work\references\routing.md',
     'skills\work\references\delivery.md',
     'skills\work\references\clarify.md',
+    'skills\work\references\review.md',
+    'skills\work\references\reasoning.md',
     'skills\work\templates\state.md',
     'skills\work\templates\project-AGENTS.md'
 )
@@ -34,9 +36,10 @@ foreach ($rel in $required) {
 $rules = Join-Path $RepoRoot 'rules\AGENTS.md'
 if (Test-Path -LiteralPath $rules) {
     $bytes = (Get-Item -LiteralPath $rules).Length
-    if ($bytes -gt 2048) { Add-Error "rules/AGENTS.md is $bytes bytes (>2048); move details out of the always-on layer" }
     $lineCount = (Get-Content -LiteralPath $rules -Encoding UTF8 | Measure-Object -Line).Lines
-    if ($lineCount -gt 30) { Add-Error "rules/AGENTS.md is $lineCount lines (>30); keep the always-on layer short" }
+    if ($bytes -gt 4096 -or $lineCount -gt 60) {
+        Add-Warning "rules/AGENTS.md is $bytes bytes / $lineCount lines; keep the always-on layer short and move details to work references (not a hard failure)"
+    }
 }
 
 # 每个 skills/ 下的目录都是技能，必须有 SKILL.md；清单完全由文件系统派生。

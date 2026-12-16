@@ -3,7 +3,6 @@
 param(
     [switch]$Check,
     [switch]$Force,
-    [switch]$KeepLegacyLinks,
     [switch]$NoAgents
 )
 
@@ -18,7 +17,6 @@ $rulesPath = Join-Path $repoRoot 'rules\AGENTS.md'
 $browserApp = Join-Path (Join-Path $dshHome 'browser') 'app'
 $browserAppSrc = Join-Path $repoRoot 'skills\edge-browser\app'
 $machineDir = Join-Path $dshHome 'machine'
-$legacySkillsRoot = Join-Path $env:USERPROFILE '.agents\skills'
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $backupDir = $null
 
@@ -79,7 +77,6 @@ function Ensure-MachineStubs {
         'README.md' = "# Local machine facts`n`nThis directory holds this machine's environment/security notes. It is intentionally NOT part of the public z-skill repository.`n"
         'skills.md' = "# Local skill installation`n`nSkill sources are linked (junction), never copied. z-skill installs its skills into ~/.dsh/skills.`n"
         'browser.md' = "# Local browser wrapper`n`nMachine-specific browser wrapper details live here; the edge-browser skill owns the generic API.`n"
-        'fleet.md' = "# Local fleet / sync notes`n`nRemote machines, SSH aliases, frp, SVN/Git sync notes live here.`n"
     }
     foreach ($name in $stubs.Keys) {
         $file = Join-Path $machineDir $name
@@ -195,14 +192,8 @@ function Check-Installed {
             if (-not (Test-SamePath $target $browserAppSrc)) { $errors += "browser app points elsewhere: $target" }
         }
     }
-    foreach ($name in @('README.md', 'skills.md', 'browser.md', 'fleet.md')) {
+    foreach ($name in @('README.md', 'skills.md', 'browser.md')) {
         if (-not (Test-Path -LiteralPath (Join-Path $machineDir $name))) { $warnings += "local machine fact missing: $(Join-Path $machineDir $name)" }
-    }
-    foreach ($legacyName in @('grill-me')) {
-        foreach ($base in @($skillsRoot, $legacySkillsRoot)) {
-            $legacy = Join-Path $base $legacyName
-            if (Test-Path -LiteralPath $legacy) { $warnings += "legacy skill still present: $legacy" }
-        }
     }
     if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'skills\desktop\desk.exe'))) {
         $warnings += "desktop binary not built: run build.cmd in skills\desktop or download the desktop-v* release asset (desk.exe)"
@@ -230,33 +221,6 @@ try {
     New-Item -ItemType Directory -Force -Path $skillsRoot | Out-Null
     foreach ($name in $skillNames) {
         Ensure-Junction -Name $name -Source (Join-Path $repoRoot (Join-Path 'skills' $name)) -Destination (Join-Path $skillsRoot $name)
-    }
-    if (-not $KeepLegacyLinks) {
-        if (-not (Test-SamePath $legacySkillsRoot $skillsRoot)) {
-            foreach ($name in $skillNames) {
-                $legacy = Join-Path $legacySkillsRoot $name
-                if (Test-Path -LiteralPath $legacy) {
-                    $item = Get-Item -LiteralPath $legacy -Force
-                    if ($item.LinkType -in @('Junction', 'SymbolicLink')) {
-                        Remove-Link $legacy
-                        Write-Host "removed legacy link: $legacy"
-                    }
-                    else { Write-Warning "legacy REAL directory left untouched: $legacy" }
-                }
-            }
-        }
-        foreach ($legacyName in @('grill-me')) {
-            foreach ($base in @($skillsRoot, $legacySkillsRoot)) {
-                $legacy = Join-Path $base $legacyName
-                if (-not (Test-Path -LiteralPath $legacy)) { continue }
-                $item = Get-Item -LiteralPath $legacy -Force
-                if ($item.LinkType -in @('Junction', 'SymbolicLink')) {
-                    Remove-Link $legacy
-                    Write-Host "removed legacy skill link: $legacy"
-                }
-                else { Write-Warning "legacy REAL skill directory left untouched: $legacy" }
-            }
-        }
     }
     Set-RootAgentsLink
     Ensure-MachineStubs
