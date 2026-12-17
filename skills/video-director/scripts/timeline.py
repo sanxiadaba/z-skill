@@ -1,0 +1,78 @@
+"""Build frame-accurate timeline.json from narration gaps + measured clip durations."""
+import argparse
+import json
+import re
+from pathlib import Path
+
+
+def norm(s: str) -> str:
+    return re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "", s)
+
+
+def segments(ln, words, start, dur):
+    parts = ln["text"].split("|")
+    if len(parts) == 1:
+        return [{"text": parts[0], "start": start, "end": start + dur}]
+    read_parts = ln["read"].split("|")
+    assert len(read_parts) == len(parts), f"{ln['id']}: '|' count differs between text and read"
+    cum, total = [], 0
+    for w in words:
+        total += len(norm(w["text"]))
+        cum.append(total)
+    cuts, acc = [], 0
+    for i, rp in enumerate(read_parts):
+        acc += len(norm(rp))
+        if i == len(read_parts) - 1:
+            cuts.append(dur)
+        else:
+            k = next((j for j, c in enumerate(cum) if c > acc), len(cum) - 1)
+            cuts.append(words[k]["f"] + 1 if words else int(dur * (i + 1) / len(parts)))
+    res = []
+    for i, part in enumerate(parts):
+        s = start + (cuts[i - 1] if i > 0 else 0)
+        e = start + (cuts[i] if i < len(parts) - 1 else dur)
+        res.append({"text": part, "start": s, "end": e})
+    return res
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--project", default=".")
+    args = ap.parse_args()
+    root = Path(args.project).resolve()
+    pj = json.loads((root / "project.json").read_text(encoding="utf-8"))
+    fps = int(pj.get("fps", 30))
+    tail = float(pj.get("tailSeconds", 3.5))
+    narr = json.loads((root / "src/data/narration.json").read_text(encoding="utf-8"))
+    vo = json.loads((root / "src/data/vo.json").read_text(encoding="utf-8"))
+    t = 0.0
+    lines = []
+    for ln in narr:
+        if ln["id"] not in vo:
+            raise SystemExit(f"timeline: no voice clip for {ln['id']} (run tts)")
+        dur = vo[ln["id"]]["dur"]
+        t += float(ln.get("gap", 0.4))
+        start = round(t * fps)
+        d = round(dur * fps)
+        words = [{"f": round(w["t"] * fps), "d": max(1, round(w["d"] * fps)), "text": w["text"]} for w in vo[ln["id"]]["words"]]
+        lines.append(
+            {
+                "id": ln["id"],
+                "sec": ln.get("sec", 0),
+                "text": ln["text"].replace("|", ""),
+                "start": start,
+                "dur": d,
+                "end": start + d,
+                "words": words,
+                "subs": segments(ln, words, start, d),
+            }
+        )
+        t += dur
+    total = round((t + tail) * fps)
+    out = {"fps": fps, "totalFrames": total, "lines": lines}
+    (root / "src/data/timeline.json").write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"timeline: {len(lines)} lines, {total} frames = {total / fps:.2f}s")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,11 @@
+{
+  "title": "示例：把文案变成视频",
+  "voice": {"name": "zh-CN-XiaoxiaoNeural", "rate": "-4%"},
+  "fps": 30,
+  "tailSeconds": 3.5,
+  "subtitle": {"fontSize": 46},
+  "loudness": {"targetLufs": -16, "maxTruePeakDb": -1.0},
+  "mix": {"voVolume": 1.5, "bgmVolume": 0.08, "bgmFile": "", "duck": 0.55, "fadeIn": 1.2, "fadeOut": 3.0},
+  "publish": {"title": "", "description": "", "tags": []},
+  "credits": ""
+}

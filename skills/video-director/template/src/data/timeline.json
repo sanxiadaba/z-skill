@@ -1,0 +1,8 @@
+{
+  "fps": 30,
+  "totalFrames": 330,
+  "lines": [
+    {"id": "n01", "sec": 0, "text": "把文案放进文件夹，开始制作。", "start": 30, "dur": 90, "end": 120, "words": [{"f": 0, "d": 80, "text": "把文案放进文件夹"}], "subs": [{"text": "把文案放进文件夹，开始制作。", "start": 30, "end": 120}]},
+    {"id": "n02", "sec": 0, "text": "其余的，交给 video director。", "start": 135, "dur": 80, "end": 215, "words": [{"f": 0, "d": 70, "text": "其余的"}], "subs": [{"text": "其余的，交给 video director。", "start": 135, "end": 215}]}
+  ]
+}
