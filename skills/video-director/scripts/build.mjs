@@ -41,4 +41,5 @@ const renderArgs = [
 step('render', () => run('npx', renderArgs, project));
 const outName = preview ? '预览.mp4' : '成片.mp4';
 step('mux', () => run(process.execPath, [path.join(S, 'mux.mjs'), '--project', project, '--video', relVideo, '--audio', 'out/audio.wav', '--out', outName, '--mode', preview ? 'preview' : 'final'], project));
+if (!preview) step('srt', () => run(process.execPath, [path.join(S, 'srt.mjs'), '--project', project, '--out', '字幕.srt'], project));
 console.log(`\ndone in ${((Date.now() - t0) / 1000).toFixed(1)}s -> ${path.join(project, outName)}`);
