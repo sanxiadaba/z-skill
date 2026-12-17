@@ -44,7 +44,7 @@
 | `repack.py` | APK 重写/对齐/重签/校验 |
 | `patch.py` | PE/ELF 补丁计划（x86/x64/ARM64 detour）；`asm` 字段走可选 keystone |
 | `unpack.py` | zip/tar/gz/xz/bz2/zst/asar/cab/msi/7z/rar/PyInstaller/UPX；`--recursive` 走可选 binwalk/unblob |
-| `gate.py` | 可改性打分 + HTTP 探测 |
+| `gate.py` | 分诊：可改性障碍 / 闸门线索 / 下一步；HTTP probe 只作线索，不输出单一判决 |
 | `out.py` / `errors.py` | 文本/JSON 输出；`ReError(message, hint, code)` |
 | `fread.py` | 用户可控输入有界读入：`read_limited()`（stat+分块+2 GiB 上限，超限明确报错不截断）、`read_tail()` |
 | `emu.py` / `pwn.py` / `liefwrap.py` | Unicorn 模拟执行 / pwntools 风格 pack/cyclic / 可选 LIEF 的 ELF RPATH 读写 |
@@ -53,16 +53,18 @@
 
 1. **不降级**：`dis/funcs/fwmap` 无 rizin 直接失败并给安装命令；`fwmap --partial` 是唯一显式降级，标 `degraded: true`。
 2. **不猜**：认不出格式/架构/向量表/哈希不符，必须报错，不返回半成品。
-3. **不特例**：不认识项目名、芯片型号；一切从文件内容推。
+3. **不特例**：不认识项目名、应用名、芯片型号；检测、评分、规则从文件内容与通用模式推；规范规则与案例记录分离。
 4. **补丁只走计划文件**：所有改动写 JSON 计划（可 diff、可重放）；执行后必须 `自检 通过`；改副本不改原件。
 5. **重签必须验**：`re repack --sign` 后必须 `校验=通过`。
-6. **输出**：默认紧凑文本（十几行）；`--json` 全量；地址十六进制带前缀，偏移是文件内偏移。
+6. **输出**：默认紧凑文本（十几行）；`--json` 全量；地址十六进制带前缀并标口径（PE/ELF 为 VA，裸 BIN 为 `--base+偏移`）；文件内偏移单列。
 7. **错误与退出码**：`ReError(message, hint, code)`；0 成功 / 1 一般错误 / 2 用法或输入错误 / 3 依赖缺失或工具内部错误（引擎/JDK/模块未装给安装命令，未预期异常用 `RE_DEBUG=1` 看堆栈；与 `references/commands.md:13` 同一口径）。
 8. **路径安全**：unpack/repack 防路径逃逸；2 GiB 炸弹上限。
 9. **外部进程**：统一走 `engines.run()`（.bat 包装 + 超时 + 杀进程树）或 `engines.run_plain()`（普通 argv，同样超时杀树）；不要裸 `subprocess.run`。
 10. **平台**：Windows 一等公民；`mem`/`chip`/CAB/MSI/build-tools 是 Windows-only，别在别的平台假装支持。
 11. **证据只记路径与哈希**：case 目录不复制样本；report 不写凭证/流量正文；正文字段只放结论与证据。
 12. **可选依赖不破坏主流程**：keystone/unicorn/lief/binwalk 都是可选；缺时 `ReError(code=3)` 给安装命令，不静默降级、不让 `doctor` 或无关命令崩。
+13. **gate 是分诊不是判决**：返回 `patchability` / `reading` / `next_steps` / `caveat`，不返回单一 `verdict`/`confidence`；
+    probe 只进线索，不参与定性；要改判定口径必须同步 CLI、测试和 `references/gate.md`。
 
 ## 5. 约定
 
@@ -103,10 +105,10 @@ $env:RE_E2E='1'; .venv\Scripts\python.exe -m pytest -q tests/acceptance/test_apk
 - `.venv`、`.pytest_cache` 不入 Git；每个技能在自己的目录建环境，不要从别的技能或旧仓库借 venv。
 - `cli.py` 是共享文件：新增模块导出 `add_parser(subparsers)`，由 `cli.py` 懒加载，避免大改共享段。
 - `engines.run()` 会 `.bat` 包装 + taskkill 杀树，`run_plain()` 不包装但同样杀树；不要绕过。
-- `disasm.py` 的 rizin JSON 解析已从后往前找候选 + 累计工作量上限，修掉 O(n²)（P13 已修）；类型特定校验只接受 list，不把嵌套 dict 交出去。
-- `patch.py` 支持 x86/x64 PE detour 与 ARM64 ELF detour（B/BL ±128MB + ADRP+ADD 重定位）；`asm` 字段走可选 keystone（P10 已扩）。
-- `unpack` 的 msiexec `/a` 会执行安装器自定义动作（P14）。
-- 大文件（P11 已修）：用户可控输入统一走 `fread.read_limited()`（stat + 分块读 + 2 GiB 上限，超限明确报错、绝不截断）；`diff`/`proto`/`blob`/`strings`/asar/PyInstaller 全字节读入但分块；`unpack` 的 PE cookie 探测只 `read_tail` 尾部 2 MiB。`patch`/`repack`/`firmware` 等需整份内存镜像的操作仍整读（代码注释说明豁免），`id` 仍只读头 4096；`detect.py` 的 JSON 探测上限 1 MiB，超过按 text 处理（安全权衡，避免用整读判定大文件类型）。
+- `disasm.py` 的 rizin JSON 解析从后往前找候选 + 累计工作量上限，避免 O(n²)；类型特定校验只接受 list，不把嵌套 dict 交出去。
+- `patch.py` 支持 x86/x64 PE detour 与 ARM64 ELF detour（B/BL ±128MB + ADRP+ADD 重定位）；`asm` 字段走可选 keystone。
+- `unpack` 的 msiexec `/a` 会执行安装器自定义动作。
+- 大文件：用户可控输入统一走 `fread.read_limited()`（stat + 分块读 + 2 GiB 上限，超限明确报错、绝不截断）；`diff`/`proto`/`blob`/`strings`/asar/PyInstaller 全字节读入但分块；`unpack` 的 PE cookie 探测只 `read_tail` 尾部 2 MiB。`patch`/`repack`/`firmware` 等需整份内存镜像的操作仍整读（代码注释说明豁免），`id` 仍只读头 4096；`detect.py` 的 JSON 探测上限 1 MiB，超过按 text 处理（安全权衡，避免用整读判定大文件类型）。
 - 反编译缓存：键是 (文件 sha256, 地址)，命中在 `--json.note` 标 `cache:命中`；`--no-cache` 强制重算；缓存目录 `data_dir()/cache/<sha256>/`，每目录最多 256 条按 mtime 淘汰。
 - 壳识别：节名 + 入口字节 + 高熵凑 ≥2 条独立信号才定性（签名只加权不单独定性），避免正常程序被误判。
 - Ghidra 必须用 `engines` 里自带的 JDK，不依赖系统默认 `java`。

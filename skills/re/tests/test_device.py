@@ -90,6 +90,21 @@ def test_list_running_only_emulators(sdk, monkeypatch):
     ]
 
 
+def test_list_adb_devices_includes_physical(sdk, monkeypatch):
+    def handler(cmd, _kw):
+        if cmd[1:3] == ["devices", "-l"]:
+            return 0, ("List of devices attached\n"
+                       "emulator-5554\tdevice product:sdk_gphone64_x86_64\n"
+                       "R58M1234\tdevice\n"), ""
+        return 0, "pixel_api35\nOK\n", ""
+
+    monkeypatch.setattr(device, "_run", Fake(handler))
+    assert device.list_adb_devices() == [
+        {"serial": "emulator-5554", "avd": "pixel_api35", "state": "device", "emulator": True},
+        {"serial": "R58M1234", "avd": None, "state": "device", "emulator": False},
+    ]
+
+
 def test_adb_failure_raises_with_code_1(sdk, monkeypatch):
     monkeypatch.setattr(device, "_run", Fake(lambda cmd, kw: (1, "", "error: device offline")))
     with pytest.raises(device.DeviceError) as err:
@@ -148,7 +163,7 @@ def test_start_builds_emulator_command_and_waits(sdk, avd_home, tmp_path, monkey
     monkeypatch.setattr(device.subprocess, "Popen",
                         lambda cmd, **kw: (popped.update(cmd=cmd, kw=kw), type("P", (), {"pid": 4321})())[1])
     dev = device.AvdDevice("pixel")
-    monkeypatch.setattr(dev, "wait_boot", lambda timeout=180: waited.update(timeout=timeout))
+    monkeypatch.setattr(dev, "wait_boot", lambda timeout=180, **kw: waited.update(timeout=timeout))
     dev.start(wait=90, headless=True)
     assert "-no-window" in popped["cmd"] and "host" in popped["cmd"]
     assert str(popped["kw"]["stdout"].name).endswith("emu.log")
@@ -167,6 +182,86 @@ def test_wait_boot_requires_boot_completed(sdk, monkeypatch):
     monkeypatch.setattr(device, "_run", fake)
     device.AvdDevice("pixel", serial="emulator-5554").wait_boot(timeout=5)
     assert fake.find("wait-for-device")
+
+
+def test_wait_boot_waits_for_delayed_adb_registration(sdk, monkeypatch):
+    monkeypatch.setattr(device.time, "sleep", lambda seconds: None)
+    values = iter([None, "emulator-5554"])
+    monkeypatch.setattr(device, "running_serial", lambda name: next(values, "emulator-5554"))
+    fake = Fake(lambda cmd, kw: (0, "1\n", ""))
+    monkeypatch.setattr(device, "_run", fake)
+    device.AvdDevice("pixel").wait_boot(timeout=5)
+    assert fake.find("wait-for-device")
+
+
+def test_wait_boot_reports_process_exit_early(sdk, tmp_path, monkeypatch):
+    monkeypatch.setattr(device.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(device, "running_serial", lambda name: None)
+    monkeypatch.setattr(device, "_log_path", lambda name: tmp_path / "emu.log")
+    (tmp_path / "emu.log").write_text("emulator: boom\n", encoding="utf-8")
+    process = type("P", (), {"poll": lambda self: 1, "returncode": 1})()
+    with pytest.raises(device.DeviceError) as err:
+        device.AvdDevice("pixel").wait_boot(timeout=5, process=process)
+    assert err.value.code == 1
+    assert "退出" in err.value.message and "boom" in err.value.hint
+
+
+def test_wait_boot_reports_process_exit_after_serial(sdk, monkeypatch):
+    monkeypatch.setattr(device.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(device, "running_serial", lambda name: "emulator-5554")
+    monkeypatch.setattr(device, "_run", Fake(lambda cmd, kw: (0, "0\n", "")))
+    process = type("P", (), {"poll": lambda self: 1, "returncode": 1})()
+    with pytest.raises(device.DeviceError) as err:
+        device.AvdDevice("pixel").wait_boot(timeout=5, process=process)
+    assert err.value.code == 1
+    assert "退出" in err.value.message
+
+
+def test_get_explicit_physical_serial_and_state_guard(sdk, monkeypatch):
+    monkeypatch.setattr(device, "list_avds", lambda: [])
+    monkeypatch.setattr(device, "list_adb_devices", lambda: [
+        {"serial": "R58M1234", "avd": None, "state": "device", "emulator": False},
+        {"serial": "OFFLINE", "avd": None, "state": "offline", "emulator": False},
+    ])
+    assert device.get("R58M1234").serial == "R58M1234"
+    with pytest.raises(device.DeviceError) as err:
+        device.get("OFFLINE")
+    assert err.value.code == 1
+    with pytest.raises(device.DeviceError) as err:
+        device.get()
+    assert err.value.code == 2
+
+
+def test_physical_booted_uses_explicit_serial(sdk, monkeypatch):
+    monkeypatch.setattr(device, "running_serial", lambda name: None)
+    monkeypatch.setattr(device, "_run", Fake(lambda cmd, kw: (0, "1\n", "")))
+    dev = device.AvdDevice("R58M1234", "R58M1234")
+    assert dev.booted()
+
+
+@pytest.mark.parametrize("action", ["start", "stop", "snapshot"])
+def test_cmd_dev_rejects_physical_for_avd_only_actions(sdk, monkeypatch, action):
+    monkeypatch.setattr(device, "list_avds", lambda: [])
+    monkeypatch.setattr(device, "get", lambda name: device.AvdDevice(name, name))
+    args = argparse.Namespace(
+        dev_action=action, name="R58M1234", wait=10, headless=True, json=False,
+        snap_action="save", tag="clean",
+    )
+    with pytest.raises(device.DeviceError) as err:
+        device.cmd_dev(args)
+    assert err.value.code == 2
+    assert "只适用于模拟器" in err.value.message
+
+
+def test_create_arm_image_on_x86_host_is_rejected(sdk, monkeypatch):
+    monkeypatch.setattr(device.platform, "machine", lambda: "AMD64")
+    fake = Fake()
+    monkeypatch.setattr(device, "_run", fake)
+    with pytest.raises(device.DeviceError) as err:
+        device.AvdDevice("pixel").create(abi="arm64-v8a")
+    assert err.value.code == 2
+    assert "NDK" in (err.value.hint or "")
+    assert not fake.calls
 
 
 def test_stop_kills_only_this_avd(sdk, monkeypatch):
@@ -307,9 +402,14 @@ def test_list_shows_avds_and_running_state(sdk, avd_home, monkeypatch, capsys):
     monkeypatch.setattr(device, "list_running", lambda: [
         {"serial": "emulator-5554", "avd": "pixel", "state": "device"},
     ])
+    monkeypatch.setattr(device, "list_adb_devices", lambda: [
+        {"serial": "emulator-5554", "avd": "pixel", "state": "device", "emulator": True},
+        {"serial": "R58M1234", "avd": None, "state": "device", "emulator": False},
+    ])
     assert device.cmd_dev(argparse.Namespace(dev_action="list", json=False)) == 0
     text = capsys.readouterr().out
     assert "arm28" in text and "未运行" in text and "emulator-5554" in text
+    assert "R58M1234" in text and "真机" in text
 
 
 def test_parser_registers_contract_commands():

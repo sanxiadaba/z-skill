@@ -149,9 +149,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("path")
     p.set_defaults(func=cmd_elf)
 
-    p = sub.add_parser("dis", help="反汇编：按地址/符号/入口")
+    p = sub.add_parser("dis", help="反汇编：按虚拟地址/符号/入口")
     p.add_argument("path")
-    p.add_argument("--at", type=_number, default=None, help="起始地址，如 0x08000114")
+    p.add_argument("--at", type=_number, default=None,
+                   help="起始虚拟地址（ELF VA / PE ImageBase+RVA），如 0x08000114")
     p.add_argument("--sym", default=None, help="起始符号名")
     p.add_argument("-n", "--count", type=int, default=20, help="指令条数（默认 20，上限 400）")
     p.add_argument("--arch", default=None, help="架构（固件推断不出时必填）")
@@ -170,9 +171,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=int, default=None, help="rizin 分析超时秒数")
     p.set_defaults(func=cmd_funcs)
 
-    p = sub.add_parser("xref", help="谁引用了这个地址")
+    p = sub.add_parser("xref", help="谁引用了这个虚拟地址")
     p.add_argument("path")
-    p.add_argument("--at", type=_number, required=True, help="被引用的地址")
+    p.add_argument("--at", type=_number, required=True, help="被引用的虚拟地址（与 dis 同口径）")
     p.add_argument("--arch", default=None)
     p.add_argument("--bits", type=int, default=None)
     p.add_argument("--deep", action="store_true", help="深度分析（aaaa，慢）")
@@ -188,7 +189,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("decompile", help="反编译一个函数（Ghidra）")
     p.add_argument("path")
-    p.add_argument("--at", type=_number, default=None, help="函数地址")
+    p.add_argument("--at", type=_number, default=None, help="函数虚拟地址（与 dis 同口径）")
     p.add_argument("--sym", default=None, help="函数名")
     p.add_argument("--base", type=_number, default=None, help="裸 BIN 的加载地址")
     p.add_argument("--timeout", type=int, default=300, help="Ghidra 超时秒数（默认 300）")
@@ -302,9 +303,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dname", default="CN=re, O=dsh-re, C=CN", help="--gen-key 的证书主题")
     p.set_defaults(func=cmd_repack)
 
-    p = sub.add_parser("gate", help="判定：客户端可改，还是服务端权威")
+    p = sub.add_parser("gate", help="分诊：可改性障碍、客户端落点、闸门线索，不输出单一判定")
     p.add_argument("path")
-    p.add_argument("--probe", default=None, help="额外探测这个 URL（只看响应是不是加密信封）")
+    p.add_argument("--probe", default=None, help="额外探测这个 URL（记录响应形态，只作线索）")
     p.add_argument("--timeout", type=float, default=8.0, help="探测超时秒数（默认 8）")
     p.set_defaults(func=cmd_gate)
 
@@ -605,10 +606,18 @@ def cmd_elf(args):
 def cmd_dis(args):
     path = Path(args.path)
     rows = disasm.dis(path, args.at, args.sym, args.count, args.arch, args.bits, args.base)
-    lines = [f"{row['addr']:#010x}  {row['bytes']:<12}  {row['disasm']}" for row in rows]
+    lines = []
+    if rows:
+        lines.append("地址          文件偏移      字节          汇编")
+    for row in rows:
+        off = row.get("file_offset")
+        off_text = f"{off:#010x}" if isinstance(off, int) else "-"
+        lines.append(f"{row['addr']:#010x}  {off_text:<12}  {row['bytes']:<12}  {row['disasm']}")
     if not lines:
         lines = ["（这个位置没有可反汇编的指令）"]
-    emit(args, lines, {"path": str(path), "instructions": rows})
+    emit(args, lines, {"path": str(path), "instructions": rows,
+                       "address_semantics": "addr=反汇编地址（PE/ELF 为 VA，裸 BIN 为 --base+文件偏移）；"
+                                            "file_offset=文件内偏移"})
     return 0
 
 
@@ -978,25 +987,30 @@ def cmd_repack(args):
 
 def cmd_gate(args):
     result = gate.gate(Path(args.path), probe_url=args.probe, timeout=args.timeout)
-    verdict = {
-        "client_patchable": "客户端可改",
-        "server_authoritative": "疑似服务端权威",
-        "inconclusive": "证据不足",
-    }[result["verdict"]]
     lines = [
-        f"{Path(args.path).name}  判定：{verdict}（置信度 {result['confidence']}）",
+        f"{Path(args.path).name}  分诊（静态线索，待验证）",
     ]
+    patch = result["patchability"]
+    lines.append("可改性  " + ("障碍：" + "、".join(patch["obstacles"]) if patch["obstacles"] else "未见明确障碍")
+                 + ("；客户端落点：" + "、".join(patch["surfaces"]) if patch["surfaces"] else ""))
+    reading = result["reading"]
+    hints = []
+    if reading["client_hints"]:
+        hints.append("本地判定线索：" + "、".join(reading["client_hints"]))
+    if reading["server_hints"]:
+        hints.append("服务端/验签线索：" + "、".join(reading["server_hints"]))
+    if reading["leads"]:
+        hints.append("待验证线索：" + "、".join(reading["leads"]))
+    lines.append("闸门线索  " + ("；".join(hints) if hints else "无（证据不足，按 gate.md 验证）"))
     for signal in result["signals"]:
-        if signal["name"] == "api_hosts":
-            lines.append(f"  {signal['weight']:+d} {signal['name']:<26} {signal['evidence']}")
-        else:
-            lines.append(f"  {signal['weight']:+d} {signal['name']:<26} {signal['evidence']}")
+        lines.append(f"  {signal['weight']:+d} {signal['name']:<26} {signal['evidence']}")
     probe = result.get("probe")
     if probe:
         state = "ok" if probe.get("ok") else f"失败({probe.get('error') or probe.get('status')})"
         lines.append(f"  探测 {probe['url']} → {state}")
     for step in result["next_steps"]:
         lines.append(f"  · {step}")
+    lines.append(f"注  {result['caveat']}")
     emit(args, lines, result)
     return 0
 

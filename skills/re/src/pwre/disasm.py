@@ -31,6 +31,7 @@ class Target:
     base: int | None = None
     vectors: list[int] = field(default_factory=list)
     temp: Path | None = None
+    kind: str = ""
 
 
 def _rizin(args: list[str], timeout: int = 180) -> str:
@@ -106,7 +107,7 @@ def target(path: Path, arch: str | None = None, bits: int | None = None, base: i
             f"这是 {info.label}，不是可反汇编的代码",
             hint="先 re id 确认是什么；文本用 re strings，压缩包用 re unpack，图片/文档没有代码可看",
         )
-    ctx = Target(prefix=[], file=str(path))
+    ctx = Target(prefix=[], file=str(path), kind=kind)
     try:
         if kind in ("ihex", "srec") or base is not None:
             # 裸 BIN 与 HEX 走同一条路：先装进映像，再从向量表推架构与种子
@@ -181,15 +182,74 @@ def dis(path: Path, at: int | None, sym: str | None, count: int,
                 f"找不到符号 {sym}",
                 hint="先用 re funcs 看有哪些函数；符号名不认识就别硬猜",
             )
+    offsets = _address_file_offsets(
+        path, [row["offset"] for row in rows], kind=ctx.kind, base=ctx.base
+    )
     return [
         {
             "addr": row["offset"],
+            "file_offset": offsets.get(row["offset"]),
             "bytes": row.get("bytes", ""),
             "disasm": row.get("disasm") or row.get("opcode", ""),
             "kind": row.get("type", ""),
         }
         for row in rows
     ]
+
+
+def _address_file_offsets(path: Path, addresses: list[int], *,
+                          kind: str | None = None, base: int | None = None) -> dict[int, int]:
+    """把 dis 输出的地址映射回文件偏移。
+
+    PE: ImageBase+RVA；ELF: PT_LOAD vaddr→offset；裸 BIN 按 --base 装载时是 base+文件偏移。
+    映射不到（固件/未知格式/节外）就不给，宁缺勿猜。
+    """
+    if not addresses:
+        return {}
+    if kind == "unknown" and base is not None:
+        # 裸 BIN 的 --base 装载：地址 = base + 原始文件偏移。不要给 HEX/SREC 做这个映射，
+        # 它们的“文件”是文本，不是装载后的映像。
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return {}
+        return {addr: addr - base for addr in addresses if base <= addr < base + size}
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(4)
+    except OSError:
+        return {}
+    result: dict[int, int] = {}
+    if head[:4] == b"\x7fELF":
+        try:
+            from elftools.elf.elffile import ELFFile
+            with open(path, "rb") as fh:
+                segments = [segment for segment in ELFFile(fh).iter_segments()
+                            if segment["p_type"] == "PT_LOAD"]
+        except Exception:
+            return {}
+        for addr in addresses:
+            for segment in segments:
+                start = int(segment["p_vaddr"])
+                if start <= addr < start + int(segment["p_filesz"]):
+                    result[addr] = int(segment["p_offset"]) + (addr - start)
+                    break
+        return result
+    if head[:2] == b"MZ":
+        try:
+            import pefile
+            pe = pefile.PE(str(path), fast_load=True)
+        except Exception:
+            return {}
+        image_base = pe.OPTIONAL_HEADER.ImageBase
+        for addr in addresses:
+            rva = addr - image_base
+            for section in pe.sections:
+                # 只有 raw 数据才在文件里有对应字节；virtual size 中超出 raw 的尾部是内存零填充。
+                if section.VirtualAddress <= rva < section.VirtualAddress + section.SizeOfRawData:
+                    result[addr] = section.PointerToRawData + (rva - section.VirtualAddress)
+                    break
+    return result
 
 
 SAFE_SYM = re.compile(r"^[A-Za-z0-9_.$@:]+$")

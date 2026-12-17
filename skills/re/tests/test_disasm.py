@@ -5,7 +5,9 @@
 """
 
 import json
+import struct
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -73,6 +75,64 @@ class RizinJsonTests(unittest.TestCase):
     def test_empty_array_accepted_with_allow_empty(self):
         with mock.patch.object(disasm, "_rizin", return_value="[LOG] [] [tail]"):
             self.assertEqual(disasm._rizin_json(["pdj", "4"], allow_empty=True), [])
+
+
+class AddressFileOffsetTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_pe_address_maps_to_file_offset(self):
+        pe = Path(__file__).resolve().parent / "fixtures" / "peinject" / "min_pe64.exe"
+        # min_pe64 的 .text/入口在 VA 0x140001000；re dis 已确认它对应文件偏移 0x200。
+        self.assertEqual(
+            disasm._address_file_offsets(pe, [0x140001000]),
+            {0x140001000: 0x200},
+        )
+
+    def test_elf_pt_load_maps_vaddr_to_file_offset(self):
+        path = self.root / "tiny.elf"
+        ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\x00" * 8
+        header = struct.pack(
+            "<16sHHIQQQIHHHHHH",
+            ident, 2, 62, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0,
+        )
+        phdr = struct.pack(
+            "<IIQQQQQQ",
+            1, 5, 0x1000, 0x400000, 0x400000, 0x100, 0x100, 0x1000,
+        )
+        path.write_bytes(header + phdr + b"\x00" * (0x1000 - len(header) - len(phdr)) + b"\x90" * 0x100)
+
+        self.assertEqual(
+            disasm._address_file_offsets(path, [0x400010, 0x4000ff, 0x400100, 0x300000]),
+            {0x400010: 0x1010, 0x4000FF: 0x10FF},
+        )
+
+    def test_raw_bin_with_base_maps_to_file_offset(self):
+        path = self.root / "raw.bin"
+        path.write_bytes(b"\x90" * 8)
+        self.assertEqual(
+            disasm._address_file_offsets(
+                path, [0x2000, 0x2007, 0x2008], kind="unknown", base=0x2000
+            ),
+            {0x2000: 0, 0x2007: 7},
+        )
+
+    def test_hex_srec_does_not_pretend_file_offset(self):
+        path = self.root / "fw.hex"
+        path.write_text(":00000001FF\n", encoding="ascii")
+        self.assertEqual(
+            disasm._address_file_offsets(path, [0x08000000], kind="ihex", base=0x08000000),
+            {},
+        )
+
+    def test_dis_row_carries_file_offset(self):
+        pe = Path(__file__).resolve().parent / "fixtures" / "peinject" / "min_pe64.exe"
+        row = {"offset": 0x140001000, "bytes": "b82a000000", "disasm": "mov eax, 0x2a"}
+        with mock.patch.object(disasm, "_rizin_json", return_value=[row]):
+            rows = disasm.dis(pe, 0x140001000, None, 1, None, None, None)
+        self.assertEqual(rows[0]["file_offset"], 0x200)
 
 
 if __name__ == "__main__":

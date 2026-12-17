@@ -13,5 +13,5 @@ skills/desktop/desk.exe
 *.log
 *.tmp
 
-# task state is never committed
-.dsh/state.md
+# task state / local case notes are never committed
+.dsh/

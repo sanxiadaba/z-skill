@@ -49,6 +49,32 @@ class CliTests(unittest.TestCase):
         self.assertEqual(done.returncode, 1)
         self.assertIn("加载地址", done.stderr)
 
+    def test_dis_prints_file_offset_column(self):
+        import argparse
+        import contextlib
+        import io
+        from unittest import mock
+
+        from pwre import cli
+
+        args = argparse.Namespace(
+            path=str(self.blob), at=0, sym=None, count=1, arch=None, bits=None,
+            base=None, json=False,
+        )
+        row = {"addr": 0x140001000, "file_offset": 0x200, "bytes": "90", "disasm": "nop"}
+        with mock.patch.object(cli.disasm, "dis", return_value=[row]):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cli.cmd_dis(args), 0)
+        text = out.getvalue()
+        self.assertIn("文件偏移", text)
+        self.assertIn("0x00000200", text)
+
+    def test_gate_cli_is_triage_not_single_verdict(self):
+        done = run("gate", str(self.blob))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("分诊", done.stdout)
+        self.assertNotIn("判定：", done.stdout)
+
     def test_json_after_subcommand(self):
         done = run("id", str(self.blob), "--json")
         self.assertEqual(done.returncode, 0, done.stderr)

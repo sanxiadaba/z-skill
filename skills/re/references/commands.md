@@ -14,6 +14,10 @@
 
 静态分析覆盖有边界：`re xref` 0 命中、`re decompile-all` 失败清单、`re funcs`/`re strings` 的条数上限只反映本次引擎实际覆盖，不等于"没有引用 / 全部函数 / 全部字符串"；文本只给结论与计数，例外与全量进 `--json`。
 
+地址口径：`dis`/`xref`/`decompile` 的 `--at` 与输出是虚拟地址（ELF VA、PE ImageBase+RVA、裸 BIN 按 `--base` 装载）；
+`strings` 输出与 `emu --at` 是文件内偏移；`patch --plan` 的 `offset` 是文件偏移、`va` 是虚拟地址。
+ELF 的 VA 与文件偏移可能差一个段偏移（先 `re elf` 看段表），不要直接把 VA 当 offset 写补丁。
+
 ## re id
 
 ```
@@ -29,7 +33,7 @@ PE 会判断"原始数据为 0 的节 + 入口落在异常段 + 高熵"，并据
 re strings 文件 [-n 4] [-m 0] [-k url] [-c 子串] [-r 正则] [-l 200] [--all] [-e gbk] [--no-utf16]
 ```
 
-扫 ASCII、UTF-16LE/BE、**GBK**（中文 Windows 程序的主要编码），输出 `偏移 编码 文本`。
+扫 ASCII、UTF-16LE/BE、**GBK**（中文 Windows 程序的主要编码），输出 `文件偏移 编码 文本`。
 `-k` 的分类：url、path、email、ip、format、hex、pem。默认最多 200 条（`--all` 看全部），
 `-e` 只扫指定编码。一条都没匹配时会说明本次扫了哪些编码，而不是干巴巴一句"没有"。
 
@@ -99,7 +103,9 @@ re funcs 文件 [-l 40] [--arch arm] [--bits 16] [--deep] [--force] [--timeout 9
 re dis 文件 [--at 0x08000114] [--sym 名字] [-n 20] [--arch arm] [--bits 16] [--base 0x08000000]
 ```
 
-输出 `地址 字节 汇编`。不给 `--at`/`--sym` 时：固件从第一个向量目标开始，PE/ELF 从 rizin 认的入口开始。
+输出 `地址 文件偏移 字节 汇编`。地址在 PE/ELF 为 VA，裸 BIN 为 `--base + 文件偏移`；
+`file_offset` 映射不到（HEX/SREC 文本、没有对应文件字节的节、未给 `--base` 的裸输入等）时为 `-`。
+不给 `--at`/`--sym` 时：固件从第一个向量目标开始，PE/ELF 从 rizin 认的入口开始。
 `--sym` 会先在符号表里解析成地址再反汇编（符号名不拼进 rizin 命令）。
 
 ## re xref
@@ -108,7 +114,7 @@ re dis 文件 [--at 0x08000114] [--sym 名字] [-n 20] [--arch arm] [--bits 16] 
 re xref 文件 --at 0x0800161c [--deep] [--force] [--timeout 90]
 ```
 
-谁引用了这个地址。
+谁引用了这个虚拟地址（与 `dis` 同口径）。
 
 ## re decompile
 
@@ -296,12 +302,14 @@ re repack in.apk -o out.apk [-r 替换目录] [--no-align] [--sign \
 re gate 文件 [--probe https://…] [--timeout 8] [--json]
 ```
 
-输出判定（`客户端可改` / `疑似服务端权威` / `证据不足`）、置信度、逐条信号（带权重与证据）、下一步建议。
-静态信号来自壳/框架/本地校验/付费墙模型/支付串/明文主机；`--probe` 只发一次 GET，看响应是不是加密信封
-（`"hash": true`、长 base64、`items` 明文列表、401/403），失败不抛异常。
-判定树与实战对照见 `references/gate.md`。
+输出分诊：可改性（障碍、客户端落点）、闸门线索（本地 / 服务端或验签 / 待验证 leads）、逐条信号、下一步建议与 caveat。
+不输出"可改 / 服务端权威"的判决；静态信号只表示线索。`weight` 仅为历史兼容的展示/排序字段，
+不参与聚合或结论，不要用正负号推导归属。
+静态信号来自壳/框架/本地校验/付费墙模型/支付串/明文主机；`--probe` 只发一次 GET，
+看响应形态（加密信封/明文列表/401），失败不抛异常，但只作为线索，不参与定性。
+验证程序见 `references/gate.md`。
 
-### patch 的实现细节与边界（踩过的坑）
+### patch 的实现细节与边界
 
 - **落点判定**：先用 rizin 深分析（`aaa`）拿函数区间，再在每个函数内部用 capstone 线性解码，
   得到"指令起始 VA 集合"；`at` 不在集合里就拒绝。整节盲扫会在数据岛处失步（curl.exe 的 `.text`
@@ -336,6 +344,13 @@ AVD 生命周期。默认镜像 `system-images;android-35;google_apis;x86_64`；
 `ca` 是尽力而为：把 PEM 推到 `/data/local/tmp` 并打印手工步骤；系统 CA 需要 `-writable-system` 启动。
 `doctor` 检查 SDK/adb/emulator/镜像/AVD/`emulator -accel-check`/frida/mitmproxy/jadx/apktool/build-tools。
 
+`list` 会另列已连 adb 的物理设备；对真机用 serial 显式指定：
+`re dev status <serial>`、`re dev install <serial> apk`、`re dev proxy <serial> HOST:PORT`、`re dev ca <serial> pem`。
+`get()` 不会自动选真机；`start`/`stop`/`snapshot` 只适用于 AVD；unauthorized/offline 设备会被拒绝并给提示。
+x86_64 主机不能跑 arm64 系统镜像；默认 x86_64 镜像带 NDK 转译（libndk_translation）时可运行 arm64 应用。
+`start` 在同一个 deadline 内轮询 adb 注册与 `boot_completed`，在轮询窗口内发现模拟器进程提前退出会带日志尾部报错；
+`adb wait-for-device` 阻塞期间退出仍可能等到该调用返回/超时后才报错（已知限制）。
+
 ## re dyn
 
 ```
@@ -351,6 +366,10 @@ frida 插桩。脚本在 `src/pwre/frida_scripts/`：`ssl_unpinning.js`、`root_
 **版本约束**：host 与 frida-server 必须完全一致，当前 pin 在 **frida 16.7.19 / frida-tools 13.7.1**。
 frida 17 把 Java/ObjC bridge 拆成 npm 包，plain `.js` 里 `Java` 未定义，所以 `ensure_frida` 检测到 ≥17 直接拒绝（code=3），不会静默失效。
 server 放 `%LOCALAPPDATA%\dsh-re\tools\frida-server\<版本>\frida-server-<版本>-android-<abi>`；`deploy` 负责 root、push、chmod、后台启动、`forward 27042`。
+**ABI 与转译**：Frida server/agent 按设备/镜像 ABI 部署。x86_64 镜像可借 NDK 转译运行 arm64 应用，
+但其中的 arm64 原生库可能不会被宿主 ABI 的 Frida 模块枚举/原生 hook 看到；这种失败是环境限制，
+不是“目标不可插桩”。native/AOT 插桩优先 arm64 真机或 arm64 镜像；在转译环境先确认模块列表，
+再决定是否换环境，别用 Java/JS 层 hook 的结果推断原生层。
 
 ## re net
 
@@ -366,7 +385,8 @@ re net export ID --format har|json [--out DIR]
 mitmproxy 抓包。`start` 起 `mitmdump -p PORT -w flows.mitm`，并生成 flush 插件（Windows 上 mitmdump
 的文件缓冲不 flush，`flows` 会一直是 0 B）；`stop` 在 Windows 用 `taskkill /T /F`。
 **`--out` 要一致**：status/flows/show 查的是 `--out` 目录里的状态与 flow 文件，换目录就查不到。
-设备侧用 `re dev proxy NAME 10.0.2.2:PORT`（模拟器）设全局代理；不认全局代理的 app 需要下一轮的透明重定向。
+设备侧用 `re dev proxy NAME 10.0.2.2:PORT`（模拟器）设全局代理；不认全局代理的 app 需要透明重定向
+（当前命令未内置透明代理，需另配网络层）。
 CA 在 `<out>/.mitm/mitmproxy-ca-cert.pem`；`re dev ca` 是手工兜底，frida `ssl_unpinning.js` 可直接让 app 接受 mitmproxy 证书。
 
 ## re case

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import platform
 import re
 import subprocess
 import time
@@ -186,16 +187,28 @@ def _avd_for_serial(serial: str) -> str | None:
     return None
 
 
-def list_running() -> list[dict]:
-    """只认 emulator-NNNN；物理设备不在设备层职责里，不猜。"""
+def list_adb_devices() -> list[dict]:
+    """所有 adb 设备：模拟器（emulator=true，带 AVD 名）与真机（emulator=false）。"""
     result = _run([adb_path(), "devices", "-l"], timeout=30)
     rows = []
     for line in (result.stdout or "").splitlines():
-        parts = line.split()
-        if len(parts) < 2 or not re.fullmatch(r"emulator-\d+", parts[0]):
+        text = line.strip()
+        if not text or text.startswith("List of devices") or text.startswith("*"):
             continue
-        rows.append({"serial": parts[0], "avd": _avd_for_serial(parts[0]), "state": parts[1]})
+        parts = text.split()
+        if len(parts) < 2:
+            continue
+        serial, state = parts[0], parts[1]
+        emulator = re.fullmatch(r"emulator-\d+", serial) is not None
+        rows.append({"serial": serial, "avd": _avd_for_serial(serial) if emulator else None,
+                     "state": state, "emulator": emulator})
     return rows
+
+
+def list_running() -> list[dict]:
+    """运行中的模拟器（AVD 生命周期只看它们；真机见 list_adb_devices）。"""
+    return [{"serial": row["serial"], "avd": row["avd"], "state": row["state"]}
+            for row in list_adb_devices() if row["emulator"]]
 
 
 def running_serial(name: str) -> str | None:
@@ -209,6 +222,15 @@ def _log_path(name: str) -> Path:
     directory = engines.data_dir() / "logs"
     directory.mkdir(parents=True, exist_ok=True)
     return directory / f"emulator-{name}.log"
+
+
+def _log_tail(path: Path, limit: int = 6) -> str:
+    try:
+        lines = [line.strip() for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+                 if line.strip()]
+    except OSError:
+        return "（无日志）"
+    return " / ".join(lines[-limit:]) or "（日志为空）"
 
 
 def _as_int(text: str | None) -> int | None:
@@ -245,19 +267,36 @@ class AvdDevice:
         return (self.adb(["shell", "getprop", key], check=False).stdout or "").strip() or None
 
     def booted(self) -> bool:
-        serial = running_serial(self.name)
+        serial = running_serial(self.name) or self.serial
         if not serial:
             return False
         self.serial = serial
         return self._prop("sys.boot_completed") == "1"
 
-    def wait_boot(self, timeout=180) -> None:
-        serial = self._serial()
-        _run([adb_path(), "-s", serial, "wait-for-device"], timeout=timeout)
+    def wait_boot(self, timeout=180, process=None) -> None:
         deadline = time.monotonic() + timeout
+        serial = self.serial or running_serial(self.name)
+        while not serial and time.monotonic() < deadline:
+            if process is not None and process.poll() is not None:
+                raise DeviceError(
+                    f"模拟器进程在启动完成前退出（退出码 {process.returncode}）",
+                    hint=f"看日志 {_log_path(self.name)}：{_log_tail(_log_path(self.name))}", code=1)
+            time.sleep(1)
+            serial = running_serial(self.name)
+        if not serial:
+            raise DeviceError(f"{self.name} 在 {timeout}s 内没有出现在 adb 里",
+                              hint=f"看模拟器日志 {_log_path(self.name)}：{_log_tail(_log_path(self.name))}",
+                              code=1)
+        self.serial = serial
+        remaining = max(1.0, deadline - time.monotonic())
+        _run([adb_path(), "-s", serial, "wait-for-device"], timeout=remaining)
         while time.monotonic() < deadline:
             if self._prop("sys.boot_completed") == "1":
                 return
+            if process is not None and process.poll() is not None:
+                raise DeviceError(
+                    f"模拟器进程在启动完成前退出（退出码 {process.returncode}）",
+                    hint=f"看日志 {_log_path(self.name)}：{_log_tail(_log_path(self.name))}", code=1)
             time.sleep(2)
         raise DeviceError(f"{self.name} 在 {timeout}s 内没有 sys.boot_completed=1",
                           hint=f"看模拟器日志 {_log_path(self.name)}；re dev status {self.name} 看串口",
@@ -270,7 +309,7 @@ class AvdDevice:
         return value
 
     def status(self) -> dict:
-        serial = running_serial(self.name)
+        serial = self.serial or running_serial(self.name)
         self.serial = serial
         if not serial:
             return {"name": self.name, "serial": None, "booted": False, "abi": None, "api": None}
@@ -280,6 +319,12 @@ class AvdDevice:
                 "api": _as_int(self._prop("ro.build.version.sdk")) if booted else None}
 
     def create(self, api=35, abi="x86_64", tag="google_apis", ram=4096, force=False) -> None:
+        host = platform.machine().lower()
+        if abi in ("arm64-v8a", "armeabi-v7a", "arm64", "arm") and host in ("amd64", "x86_64"):
+            raise DeviceError(
+                f"x86_64 主机不能运行 {abi} 系统镜像（QEMU2 不支持）",
+                hint="用 --abi x86_64 建镜像；x86_64 镜像可借 NDK 转译（libndk_translation）运行 arm64 应用",
+                code=2)
         package = f"system-images;android-{api};{tag};{abi}"
         image = sdk_root() / "system-images" / f"android-{api}" / tag / abi / "system.img"
         if not image.is_file():
@@ -317,7 +362,7 @@ class AvdDevice:
                                        stdout=handle, stderr=subprocess.STDOUT,
                                        env=_env(require_java=False))
         out.warn(f"模拟器已拉起 pid={process.pid}，日志 {log}")
-        self.wait_boot(wait)
+        self.wait_boot(wait, process=process)
 
     def stop(self) -> None:
         serial = running_serial(self.name)
@@ -425,8 +470,21 @@ def _patch_config(config: Path, ram: int) -> None:
 def get(name: str | None = None) -> AvdDevice:
     if name:
         if name not in list_avds():
-            raise DeviceError(f"没有名为 {name} 的 AVD",
-                              hint=f"现有：{', '.join(list_avds()) or '（无）'}；re dev create {name}",
+            try:
+                devices = list_adb_devices()
+            except ReError:
+                devices = []
+            for row in devices:
+                if row["serial"] == name:
+                    if row["state"] != "device":
+                        raise DeviceError(
+                            f"设备 {name} 状态是 {row['state']}，不能操作",
+                            hint="unauthorized：在手机上允许 USB 调试；offline：重插 USB 或 adb kill-server 后重试",
+                            code=1)
+                    return AvdDevice(name, name)
+            raise DeviceError(f"没有名为 {name} 的 AVD 或 serial",
+                              hint=f"现有 AVD：{', '.join(list_avds()) or '（无）'}；"
+                                   "re dev list 看已连设备；re dev create <名字>",
                               code=2)
         return AvdDevice(name, running_serial(name))
     running = [row for row in list_running() if row["avd"]]
@@ -511,9 +569,13 @@ def _cmd_list(args) -> int:
     names = list_avds()
     try:
         running = list_running()
-    except DeviceError as exc:
+    except ReError as exc:
         out.warn(f"adb 不可用，只列 AVD：{exc.message}")
         running = []
+    try:
+        physical = [row for row in list_adb_devices() if not row["emulator"]]
+    except ReError:
+        physical = []
     by_name = {row["avd"]: row for row in running if row["avd"]}
     lines = [f"AVD      {len(names)} 个（{avd_home()}）"]
     for name in names:
@@ -523,11 +585,15 @@ def _cmd_list(args) -> int:
     for row in running:
         if not row["avd"]:
             lines.append(f"  {'?':<14} {row['serial']:<16} {row['state']}（读不到 AVD 名）")
+    if physical:
+        lines.append(f"真机/其它 adb 设备 {len(physical)} 个（用 serial 显式指定）")
+        for row in physical:
+            lines.append(f"  {row['serial']:<30} {row['state']}")
     payload = {"avds": [{"name": name,
                          "serial": by_name[name]["serial"] if name in by_name else None,
                          "state": by_name[name]["state"] if name in by_name else "stopped"}
                         for name in names],
-               "running": running}
+               "running": running, "devices": physical}
     out.emit(args, lines, payload)
     return 0
 
@@ -556,6 +622,9 @@ def cmd_dev(args) -> int:
                           hint="re dev list | create | start | stop | status | snapshot | root "
                                "| install | proxy | ca | doctor", code=2)
     dev = get(args.name)
+    if action in ("start", "stop", "snapshot") and args.name not in list_avds():
+        raise DeviceError(f"{args.name} 不是 AVD，{action} 只适用于模拟器",
+                          hint="真机用 serial 做 status/install/proxy/ca；AVD 用 re dev list 看名字", code=2)
     if action == "start":
         dev.start(wait=args.wait, headless=args.headless)
         print(f"{dev.name} 已启动：{dev.serial}")

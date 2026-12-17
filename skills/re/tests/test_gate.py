@@ -1,6 +1,7 @@
 """gate 的回归测试：假 APK + 本地 HTTP 探测，全程不联网。
 
-覆盖三种静态判定、probe 的加密/明文翻转、连不上不抛异常，以及返回结构稳定。
+gate 现在是分诊：可改性/闸门线索只作假设，不再输出单一 verdict。
+覆盖静态线索、probe 只作线索、连不上不抛异常，以及返回结构稳定。
 """
 
 import json
@@ -18,12 +19,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from pwre.gate import gate  # noqa: E402
 
-TOP_KEYS = {"verdict", "confidence", "target", "signals", "probe", "next_steps"}
+TOP_KEYS = {"target", "signals", "probe", "patchability", "reading", "next_steps", "caveat"}
 TARGET_KEYS = {"kind", "path", "size"}
 SIGNAL_KEYS = {"name", "weight", "evidence"}
 PROBE_KEYS = {
     "url", "ok", "status", "content_type", "error", "bytes", "note", "signals", "weight",
 }
+PATCHABILITY_KEYS = {"obstacles", "surfaces", "note"}
+READING_KEYS = {"client_hints", "server_hints", "leads", "note"}
 
 
 _FILE_SEQ = count(1)
@@ -94,32 +97,39 @@ class _JsonHandler(BaseHTTPRequestHandler):
         pass
 
 
-class StaticVerdictTests(unittest.TestCase):
+class StaticReadingTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
 
-    def test_packed_apk_is_server_authoritative(self):
+    def test_packer_and_integrity_are_patchability_obstacles(self):
         result = gate(server_apk(self._tmp.name))
-        self.assertEqual(result["verdict"], "server_authoritative")
-        self.assertEqual(result["confidence"], "high")
+        self.assertIn("packer", result["patchability"]["obstacles"])
+        self.assertIn("local_integrity", result["patchability"]["obstacles"])
+        # 加壳/完整性只说明改动有前置障碍，不构成"结果由服务端计算"的结论。
+        self.assertEqual(result["reading"]["client_hints"], [])
+        self.assertEqual(result["reading"]["server_hints"], [])
+        self.assertIn("paywall_model", result["reading"]["leads"])
         names = {item["name"] for item in result["signals"]}
         self.assertIn("packer", names)
         self.assertIn("local_integrity", names)
         self.assertEqual(result["target"]["kind"], "apk")
         self.assertGreater(result["target"]["size"], 0)
 
-    def test_flutter_apk_is_client_patchable(self):
+    def test_framework_is_surface_not_a_verdict(self):
         result = gate(client_apk(self._tmp.name))
-        self.assertEqual(result["verdict"], "client_patchable")
+        self.assertIn("framework", result["patchability"]["surfaces"])
+        self.assertEqual(result["reading"]["client_hints"], [])
+        self.assertEqual(result["reading"]["server_hints"], [])
         names = {item["name"] for item in result["signals"]}
         self.assertIn("framework", names)
         self.assertNotIn("packer", names)
 
-    def test_plain_apk_is_inconclusive(self):
+    def test_plain_apk_has_no_signals(self):
         result = gate(inconclusive_apk(self._tmp.name))
-        self.assertEqual(result["verdict"], "inconclusive")
         self.assertEqual(result["signals"], [])
+        self.assertEqual(result["patchability"]["obstacles"], [])
+        self.assertEqual(result["reading"]["client_hints"], [])
 
     def test_api_hosts_are_deduped_in_evidence(self):
         path = make_apk(self._tmp.name, {
@@ -132,7 +142,7 @@ class StaticVerdictTests(unittest.TestCase):
         self.assertEqual(signal["weight"], 0)
         self.assertEqual(signal["evidence"].count("https://api.example.com"), 1)
         self.assertIn("https://cdn.example.com", signal["evidence"])
-        self.assertEqual(result["verdict"], "inconclusive")
+        self.assertIn("api_hosts", result["reading"]["leads"])
 
     def test_result_shape_is_stable(self):
         for path in (
@@ -143,12 +153,13 @@ class StaticVerdictTests(unittest.TestCase):
             result = gate(path)
             self.assertEqual(set(result), TOP_KEYS)
             self.assertEqual(set(result["target"]), TARGET_KEYS)
+            self.assertEqual(set(result["patchability"]), PATCHABILITY_KEYS)
+            self.assertEqual(set(result["reading"]), READING_KEYS)
             self.assertEqual(result["target"]["path"], str(path))
             self.assertEqual(result["target"]["size"], path.stat().st_size)
-            self.assertIn(result["verdict"], {"client_patchable", "server_authoritative", "inconclusive"})
-            self.assertIn(result["confidence"], {"high", "medium", "low"})
             self.assertIsNone(result["probe"])
             self.assertGreaterEqual(len(result["next_steps"]), 3)
+            self.assertIsInstance(result["caveat"], str)
             for step in result["next_steps"]:
                 self.assertIsInstance(step, str)
                 self.assertTrue(step.strip())
@@ -157,12 +168,12 @@ class StaticVerdictTests(unittest.TestCase):
                 self.assertIsInstance(item["weight"], int)
 
 
-class BinaryVerdictTests(unittest.TestCase):
+class BinaryReadingTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
 
-    def test_pe_with_public_key_and_verifier_is_server(self):
+    def test_pe_with_public_key_and_verifier_is_a_server_hint(self):
         path = Path(self._tmp.name) / "licensed.exe"
         path.write_bytes(
             b"MZ" + b"\x00" * 256
@@ -170,9 +181,9 @@ class BinaryVerdictTests(unittest.TestCase):
         )
         result = gate(path)
         self.assertEqual(result["target"]["kind"], "pe")
-        self.assertEqual(result["verdict"], "server_authoritative")
+        self.assertIn("signed_license_check", result["reading"]["server_hints"])
 
-    def test_pe_with_local_flag_only_is_client(self):
+    def test_pe_with_two_local_markers_is_a_client_hint(self):
         path = Path(self._tmp.name) / "local.exe"
         path.write_bytes(
             b"MZ" + b"\x00" * 256
@@ -181,12 +192,19 @@ class BinaryVerdictTests(unittest.TestCase):
         result = gate(path)
         names = {item["name"] for item in result["signals"]}
         self.assertIn("local_flag_check", names)
-        # 纯字符串共现只算线索：没有结构性证据（壳/框架/完整性/验签/探测）不下结论。
-        # 实战教训：curl.exe 里有 "not registered"、winlogon.exe 里有 "licensestatus"。
-        self.assertEqual(result["verdict"], "inconclusive")
-        self.assertTrue(result["next_steps"])
+        self.assertIn("local_flag_check", result["reading"]["client_hints"])
 
-    def test_pe_with_signature_and_two_local_markers_is_client(self):
+    def test_single_local_marker_substring_is_not_double_counted(self):
+        # 'isLicensed' 里包含 'licensed'：不能因为子串命中就算两处。
+        path = Path(self._tmp.name) / "one.exe"
+        path.write_bytes(b"MZ" + b"\x00" * 256 + b"isLicensed\x00")
+        result = gate(path)
+        names = {item["name"] for item in result["signals"]}
+        self.assertIn("local_flag_hint", names)
+        self.assertNotIn("local_flag_check", names)
+        self.assertEqual(result["reading"]["client_hints"], [])
+
+    def test_pe_with_signature_and_two_local_markers_keeps_both_hints(self):
         path = Path(self._tmp.name) / "licensed.exe"
         path.write_bytes(
             b"MZ" + b"\x00" * 256
@@ -194,10 +212,12 @@ class BinaryVerdictTests(unittest.TestCase):
             + b"isLicensed\x00registered\x00trial\x00"
         )
         result = gate(path)
-        names = {item["name"] for item in result["signals"]}
-        self.assertIn("signed_license_check", names)
-        self.assertIn("flag_overrides_signature", names)
-        self.assertEqual(result["verdict"], "client_patchable")
+        self.assertIn("signed_license_check", result["reading"]["server_hints"])
+        self.assertIn("local_flag_check", result["reading"]["client_hints"])
+        self.assertIn("flag_overrides_signature", result["reading"]["client_hints"])
+        # 两边的线索同时存在时不给单一结论，必须先验证验签结果落在哪。
+        self.assertTrue(result["reading"]["client_hints"])
+        self.assertTrue(result["reading"]["server_hints"])
 
     def test_elf_kind_is_detected(self):
         path = Path(self._tmp.name) / "license.elf"
@@ -224,9 +244,11 @@ class ProbeTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.apk = inconclusive_apk(self._tmp.name)
-        self.assertEqual(gate(self.apk)["verdict"], "inconclusive")
 
-    def test_encrypted_envelope_flips_to_server(self):
+    def _probe(self, path, timeout=2.0):
+        return gate(self.apk, probe_url=f"{self.base}{path}", timeout=timeout)["probe"]
+
+    def test_encrypted_envelope_is_only_a_lead(self):
         result = gate(self.apk, probe_url=f"{self.base}/encrypted", timeout=2.0)
         probe = result["probe"]
         self.assertIsNotNone(probe)
@@ -235,25 +257,26 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(probe["status"], 200)
         self.assertIsNone(probe["error"])
         self.assertEqual(probe["weight"], 3)
-        self.assertEqual(result["verdict"], "server_authoritative")
         self.assertEqual(_JsonHandler.last_accept, "application/json")
         self.assertIn("probe_encrypted_envelope", {item["name"] for item in result["signals"]})
+        self.assertIn("probe_encrypted_envelope", result["reading"]["leads"])
+        self.assertEqual(result["reading"]["server_hints"], [])
 
-    def test_plaintext_items_flips_to_client(self):
+    def test_plaintext_items_is_only_a_lead(self):
         result = gate(self.apk, probe_url=f"{self.base}/plain", timeout=2.0)
         probe = result["probe"]
         self.assertTrue(probe["ok"])
         self.assertEqual(probe["weight"], -2)
-        self.assertEqual(result["verdict"], "client_patchable")
-        signal = next(item for item in probe["signals"] if item["name"] == "probe_plaintext_json")
-        self.assertEqual(signal["weight"], -2)
+        self.assertIn("probe_plaintext_json", {item["name"] for item in probe["signals"]})
+        self.assertIn("probe_plaintext_json", result["reading"]["leads"])
+        self.assertEqual(result["reading"]["client_hints"], [])
 
-    def test_probe_results_change_verdict(self):
+    def test_probe_results_are_parenthesized_without_verdict(self):
         encrypted = gate(self.apk, probe_url=f"{self.base}/encrypted", timeout=2.0)
         plain = gate(self.apk, probe_url=f"{self.base}/plain", timeout=2.0)
-        self.assertNotEqual(encrypted["verdict"], plain["verdict"])
-        self.assertEqual(encrypted["verdict"], "server_authoritative")
-        self.assertEqual(plain["verdict"], "client_patchable")
+        self.assertNotEqual(encrypted["reading"]["leads"], plain["reading"]["leads"])
+        self.assertEqual(encrypted["reading"]["client_hints"], [])
+        self.assertEqual(plain["reading"]["server_hints"], [])
 
     def test_401_requires_auth(self):
         result = gate(self.apk, probe_url=f"{self.base}/denied", timeout=2.0)
@@ -262,6 +285,7 @@ class ProbeTests(unittest.TestCase):
         self.assertIsNone(probe["error"])
         self.assertEqual(probe["weight"], 2)
         self.assertIn("probe_auth_required", {item["name"] for item in probe["signals"]})
+        self.assertIn("probe_auth_required", result["reading"]["leads"])
 
     def test_unreachable_probe_records_error_without_raising(self):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -273,7 +297,6 @@ class ProbeTests(unittest.TestCase):
         self.assertFalse(probe["ok"])
         self.assertTrue(probe["error"])
         self.assertEqual(probe["weight"], 0)
-        self.assertEqual(result["verdict"], "inconclusive")
         self.assertIn("probe_unreachable", {item["name"] for item in probe["signals"]})
         self.assertGreaterEqual(len(result["next_steps"]), 3)
 
