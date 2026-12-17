@@ -3,6 +3,7 @@
 都是纯函数，不依赖引擎、网络、硬件。
 """
 
+import os
 import struct
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from pwre import apk, axml, chip, engines, scan  # noqa: E402
+from pwre.errors import ReError  # noqa: E402
 from pwre.detect import FileInfo, packer_name  # noqa: E402
 
 
@@ -74,6 +76,13 @@ class ApkFrameworkTests(unittest.TestCase):
 
 
 class EngineVersionTests(unittest.TestCase):
+    def test_proxy_map_splits_windows_form_and_rejects_socks(self):
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "socks5://127.0.0.1:1080"}, clear=True):
+            with self.assertRaises(ReError):
+                engines._proxy_map()
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:7890"}, clear=True):
+            self.assertEqual(engines._proxy_map(), {"https": "http://127.0.0.1:7890"})
+
     def _version(self, text):
         done = mock.Mock(returncode=0, stdout="", stderr=text)
         with mock.patch.object(engines.subprocess, "run", return_value=done), \

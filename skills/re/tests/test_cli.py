@@ -75,6 +75,101 @@ class CliTests(unittest.TestCase):
         self.assertIn("分诊", done.stdout)
         self.assertNotIn("判定：", done.stdout)
 
+    def test_xref_funcs_and_decompile_print_file_offsets(self):
+        import argparse
+        import contextlib
+        import io
+        from unittest import mock
+
+        from pwre import cli
+
+        pe = Path(__file__).resolve().parent / "fixtures" / "peinject" / "min_pe64.exe"
+        xargs = argparse.Namespace(
+            path=str(pe), at=0x140001000, arch=None, bits=None, deep=False, force=False,
+            base=None, timeout=None, json=False,
+        )
+        rows = [{"from": 0x140001000, "from_file_offset": 0x200, "type": "call", "opcode": "bl"}]
+        with mock.patch.object(cli.disasm, "xrefs", return_value=rows):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cli.cmd_xref(xargs), 0)
+        self.assertIn("0x00000200", out.getvalue())
+
+        fargs = argparse.Namespace(
+            path=str(pe), limit=10, arch=None, bits=None, deep=False, force=False,
+            base=None, timeout=None, json=False,
+        )
+        rows = [{"name": "f", "offset": 0x140001000, "file_offset": 0x200, "size": 6,
+                 "nbbs": 1, "name_source": "推断"}]
+        with mock.patch.object(cli.disasm, "functions", return_value=(rows, 1)):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cli.cmd_funcs(fargs), 0)
+        self.assertIn("0x00000200", out.getvalue())
+
+        dargs = argparse.Namespace(
+            path=str(pe), at=0x140001000, sym=None, base=None, timeout=30,
+            no_cache=True, json=False,
+        )
+        result = {"name": "f", "entry": "140001000", "c": "int f(void) { return 0; }"}
+        with mock.patch.object(cli.decompile, "decompile", return_value=result):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cli.cmd_decompile(dargs), 0)
+        self.assertIn("文件偏移 0x00000200", out.getvalue())
+
+        aargs = argparse.Namespace(
+            path=str(pe), out=str(self.dir / "all.c"), base=None, timeout=30,
+            force=True, json=False,
+        )
+        Path(aargs.out).write_text("// === f @ 140001000 size=6\nint f(void) { return 0; }\n",
+                                   encoding="utf-8")
+        stat = {"ok": 1, "total": 1, "failures": []}
+        with mock.patch.object(cli.decompile, "decompile_all", return_value=stat):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cli.cmd_decompile_all(aargs), 0)
+        sidecar = Path(aargs.out).with_name("all.c.offsets.tsv")
+        self.assertIn("文件偏移", out.getvalue() + sidecar.read_text(encoding="utf-8").replace("file_offset", "文件偏移"))
+        self.assertIn("0x200", sidecar.read_text(encoding="utf-8"))
+
+    def test_decompile_unmappable_still_reports_null_file_offset(self):
+        import argparse
+        import contextlib
+        import io
+        from unittest import mock
+
+        from pwre import cli
+
+        args = argparse.Namespace(
+            path=str(self.text), at=0x1000, sym=None, base=None, timeout=30,
+            no_cache=True, json=True,
+        )
+        result = {"name": "f", "entry": "140001000", "c": "int f(void) { return 0; }"}
+        with mock.patch.object(cli.decompile, "decompile", return_value=result):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cli.cmd_decompile(args), 0)
+        payload = json.loads(out.getvalue())
+        self.assertIn("file_offset", payload)
+        self.assertIsNone(payload["file_offset"])
+
+    def test_decompile_sym_uses_ghidra_entry_for_file_offset(self):
+        import argparse
+        import contextlib
+        import io
+        from unittest import mock
+
+        from pwre import cli
+
+        pe = Path(__file__).resolve().parent / "fixtures" / "peinject" / "min_pe64.exe"
+        args = argparse.Namespace(
+            path=str(pe), at=None, sym="entry", base=None, timeout=30,
+            no_cache=True, json=True,
+        )
+        result = {"name": "entry", "entry": "140001000", "c": "int entry(void) { return 0; }"}
+        with mock.patch.object(cli.decompile, "decompile", return_value=result):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cli.cmd_decompile(args), 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["file_offset"], 0x200)
+        self.assertEqual(payload["name_source"], "确认")
+
     def test_json_after_subcommand(self):
         done = run("id", str(self.blob), "--json")
         self.assertEqual(done.returncode, 0, done.stderr)

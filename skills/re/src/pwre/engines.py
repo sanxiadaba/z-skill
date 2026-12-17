@@ -101,6 +101,7 @@ OPTIONAL = {
     "apktool": "APK 反编译/回编译（re apk unpack 用，需要 java）",
     "jadx": "dex → Java 源码（re apk java 用）",
     "buildtools": "APK 重签（apksigner/zipalign，re repack --sign 用）",
+    "blutter": "Flutter/Dart AOT 分析（re aot 用；首次按 Dart 版本构建，需 CMake/Ninja/编译器）",
 }
 
 
@@ -158,6 +159,78 @@ def buildtools_path() -> str | None:
     return _which("apksigner")
 
 
+BLUTTER_URL = "https://github.com/worawit/blutter.git"
+BLUTTER_COMMIT = "4a60ac648bf448c5a7596437243bcd0b9376fdf0"
+
+
+def blutter_dir() -> Path:
+    """blutter checkout 目录；RE_BLUTTER_DIR 可用于已有本地安装。"""
+    env = os.environ.get("RE_BLUTTER_DIR")
+    if env:
+        return Path(env)
+    return tools_dir() / "blutter"
+
+
+def blutter_path() -> str | None:
+    candidate = blutter_dir() / "blutter.py"
+    return str(candidate) if candidate.is_file() else None
+
+
+def _blutter_win_ready(target: Path) -> bool:
+    if os.name != "nt":
+        return True
+    return all((target / "bin" / name).is_file()
+               for name in ("capstone.dll", "icudt73.dll", "icuuc73.dll"))
+
+
+def _prepare_blutter_windows(target: Path, script_result_hint: str) -> None:
+    if os.name != "nt" or _blutter_win_ready(target):
+        return
+    script = target / "scripts" / "init_env_win.py"
+    if not script.is_file():
+        raise ReError("blutter 缺少 Windows 环境初始化脚本", hint=str(script), code=1)
+    result = run([sys.executable, str(script)], timeout=900, cwd=str(target))
+    if result.returncode != 0:
+        tail = "\n".join(((result.stdout or "") + "\n" + (result.stderr or "")).strip().splitlines()[-8:])
+        raise ReError(f"blutter Windows 环境初始化失败：{tail[:500]}",
+                      hint=f"{script_result_hint}；确认 Visual Studio C++ 工具、网络和 Python requests", code=1)
+    if not _blutter_win_ready(target):
+        raise ReError("blutter Windows 初始化完成但 ICU/Capstone DLL 仍缺失",
+                      hint=f"检查 {target / 'bin'}；{script_result_hint}", code=1)
+
+
+def install_blutter() -> Path:
+    """克隆并初始化 blutter（固定 commit）；不触发 Dart VM 构建，首次 re aot 才按目标版本构建。"""
+    target = tools_dir() / "blutter"
+    git = shutil.which("git")
+    if not git:
+        raise ReError("缺少 git，无法获取 blutter", hint="安装 git 后重跑 re setup --blutter", code=3)
+    if not (target / "blutter.py").is_file():
+        if target.exists():
+            raise ReError(f"blutter 目录存在但没有 blutter.py：{target}",
+                          hint="确认这是不是半个安装；清掉该目录后重试，或用 RE_BLUTTER_DIR 指定既有 checkout", code=1)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        result = run([git, "clone", BLUTTER_URL, str(target)], timeout=600)
+        if result.returncode != 0:
+            raise ReError(f"克隆 blutter 失败：{(result.stderr or result.stdout or '').strip()[:300]}",
+                          hint=f"检查网络/代理；或手工把 checkout 放到 {target} 并设 RE_BLUTTER_DIR", code=1)
+        result = run([git, "-C", str(target), "checkout", BLUTTER_COMMIT], timeout=120)
+        if result.returncode != 0:
+            raise ReError(f"blutter checkout 固定 commit 失败：{(result.stderr or '').strip()[:300]}",
+                          hint="网络/远端变更；可手工 checkout 后设 RE_BLUTTER_DIR", code=1)
+    else:
+        head = run([git, "-C", str(target), "rev-parse", "HEAD"], timeout=60)
+        if head.returncode != 0 or (head.stdout or "").strip() != BLUTTER_COMMIT:
+            result = run([git, "-C", str(target), "checkout", BLUTTER_COMMIT], timeout=120)
+            if result.returncode != 0:
+                raise ReError(f"已有 blutter 不是固定 commit，且 checkout {BLUTTER_COMMIT} 失败",
+                              hint="清掉该目录后重跑，或用 RE_BLUTTER_DIR 指定已验证的 checkout", code=1)
+    _prepare_blutter_windows(target, "重跑 re setup --blutter 可继续初始化")
+    if not (target / "blutter.py").is_file():
+        raise ReError("blutter 安装后仍没有 blutter.py", hint=f"检查 {target}", code=1)
+    return target
+
+
 def optional_status() -> list[dict]:
     return [
         {"name": name, "path": globals()[f"{name}_path"](), "purpose": purpose}
@@ -179,12 +252,25 @@ def require(name: str) -> str:
 # ---------------------------------------------------------------- 下载
 
 
-def _proxy_url() -> str | None:
-    """环境变量优先，其次 Windows 注册表（DSH 进程常常拿不到最新的环境变量）。"""
+def _proxy_map() -> dict:
+    """环境变量优先，其次 Windows 注册表（DSH 进程常常拿不到最新的环境变量）。
+
+    Windows 的 ProxyServer 可能是 `http=...;https=...` 或裸 `host:port`；按协议拆开。
+    urllib 不支持 SOCKS，遇到时明确拒绝，别让下载在连接阶段给出难懂错误。
+    """
+    def proxy(value: str) -> str:
+        text = value.strip()
+        if text.lower().startswith(("socks://", "socks5://", "socks5h://")):
+            raise ReError("不支持 SOCKS 代理下载", hint="改用 HTTP(S) 代理，例如 HTTPS_PROXY=http://127.0.0.1:7890", code=3)
+        return text if "://" in text else f"http://{text}"
+
     for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY"):
         value = os.environ.get(key)
         if value:
-            return value
+            selected = proxy(value)
+            if key.lower() in ("all_proxy", "http_proxy"):
+                return {"http": selected, "https": selected}
+            return {"https": selected}
     if os.name == "nt":
         try:
             import winreg
@@ -194,16 +280,31 @@ def _proxy_url() -> str | None:
                 if enabled:
                     server, _ = winreg.QueryValueEx(key, "ProxyServer")
                     if server:
-                        return server if "://" in server else f"http://{server}"
+                        if "=" in server:
+                            mapping = {}
+                            for item in server.split(";"):
+                                if "=" in item:
+                                    scheme, value = item.split("=", 1)
+                                    mapping[scheme.strip().lower()] = proxy(value)
+                            if mapping:
+                                return mapping
+                        selected = proxy(server)
+                        return {"http": selected, "https": selected}
         except OSError:
             pass
-    return None
+    return {}
+
+
+def _proxy_url() -> str | None:
+    """兼容旧调用：单个代理 URL。"""
+    mapping = _proxy_map()
+    return mapping.get("https") or mapping.get("http")
 
 
 def _opener():
-    proxy = _proxy_url()
+    proxy = _proxy_map()
     if proxy:
-        return build_opener(ProxyHandler({"http": proxy, "https": proxy}))
+        return build_opener(ProxyHandler(proxy))
     return build_opener()
 
 
@@ -464,8 +565,11 @@ def setup(names) -> int:
                     print(f"buildtools 已就位：{buildtools_path()}", file=sys.stderr)
                 else:
                     install_buildtools()
+            elif name == "blutter":
+                path = install_blutter()
+                print(f"blutter 已就位：{path / 'blutter.py'}", file=sys.stderr)
             else:
-                raise ReError(f"不认识的引擎：{name}", hint="可用：rizin、ghidra、java、buildtools")
+                raise ReError(f"不认识的目标：{name}", hint="可用：rizin、ghidra、java、buildtools、blutter")
         except ReError as exc:
             failed += 1
             print(f"re: {exc.message}", file=sys.stderr)

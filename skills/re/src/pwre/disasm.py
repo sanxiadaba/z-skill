@@ -107,6 +107,9 @@ def target(path: Path, arch: str | None = None, bits: int | None = None, base: i
             f"这是 {info.label}，不是可反汇编的代码",
             hint="先 re id 确认是什么；文本用 re strings，压缩包用 re unpack，图片/文档没有代码可看",
         )
+    if base is not None and kind in ("pe", "elf"):
+        raise ReError("PE/ELF 已自带装载地址，--base 只用于裸 BIN/HEX/SREC",
+                      hint="去掉 --base；要改装载地址请先确认格式语义，不能把文件偏移当 VA", code=2)
     ctx = Target(prefix=[], file=str(path), kind=kind)
     try:
         if kind in ("ihex", "srec") or base is not None:
@@ -241,14 +244,21 @@ def _address_file_offsets(path: Path, addresses: list[int], *,
             pe = pefile.PE(str(path), fast_load=True)
         except Exception:
             return {}
+        try:
+            file_size = path.stat().st_size
+        except OSError:
+            return {}
         image_base = pe.OPTIONAL_HEADER.ImageBase
         for addr in addresses:
             rva = addr - image_base
             for section in pe.sections:
                 # 只有 raw 数据才在文件里有对应字节；virtual size 中超出 raw 的尾部是内存零填充。
                 if section.VirtualAddress <= rva < section.VirtualAddress + section.SizeOfRawData:
-                    result[addr] = section.PointerToRawData + (rva - section.VirtualAddress)
-                    break
+                    offset = section.PointerToRawData + (rva - section.VirtualAddress)
+                    if offset < file_size:
+                        result[addr] = offset
+                        break
+        return result
     return result
 
 
@@ -302,10 +312,14 @@ def functions(path: Path, limit: int = 60, arch: str | None = None, bits: int | 
         # 固件用 aaaa（有向量表当根）；PE/ELF 默认 aa，--deep 才 aaaa
         args += ["-c", "aaaa" if (deep or ctx.vectors) else "aa"]
         args += ["-c", "aflj", ctx.file]
-        rows = _rizin_json(args, timeout=timeout or (90 if ctx.vectors else 45))
+    rows = _rizin_json(args, timeout=timeout or (90 if ctx.vectors else 45), allow_empty=True)
     if not isinstance(rows, list):
         rows = []
     rows.sort(key=lambda row: row.get("offset", 0) or 0)
+    offsets = _address_file_offsets(path, [row.get("offset", 0) for row in rows],
+                                    kind=ctx.kind, base=ctx.base)
+    for row in rows:
+        row["file_offset"] = offsets.get(row.get("offset", 0))
     return rows[:limit], len(rows)
 
 
@@ -319,5 +333,15 @@ def xrefs(path: Path, at: int, arch: str | None = None, bits: int | None = None,
             args += ["-c", command]
         args += ["-c", "aaaa" if (deep or ctx.vectors) else "aa"]
         args += ["-c", f"axtj @ {at:#x}", ctx.file]
-        rows = _rizin_json(args, timeout=timeout or (90 if ctx.vectors else 45))
-    return rows if isinstance(rows, list) else []
+    rows = _rizin_json(args, timeout=timeout or (90 if ctx.vectors else 45), allow_empty=True)
+    rows = rows if isinstance(rows, list) else []
+    offsets = _address_file_offsets(path, [row.get("from", 0) for row in rows],
+                                    kind=ctx.kind, base=ctx.base)
+    to_offsets = _address_file_offsets(path, [row["to"] for row in rows if isinstance(row.get("to"), int)],
+                                       kind=ctx.kind, base=ctx.base)
+    for row in rows:
+        if "from" in row:
+            row["from_file_offset"] = offsets.get(row.get("from"))
+        if isinstance(row.get("to"), int):
+            row["to_file_offset"] = to_offsets.get(row["to"])
+    return rows

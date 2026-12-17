@@ -27,7 +27,8 @@
 | `diff.py` | 4 KB 块差异 + PE 结构差异 |
 | `disasm.py` | rizin 唯一入口（pdj/aflj/axtj/aa/af） |
 | `engines.py` | 引擎/工具定位、下载（断点续传）、JDK、统一 `run()`（.bat 包装+超时+杀树）与 `run_plain()`（普通 argv，同样超时杀树） |
-| `decompile.py` | Ghidra headless 单函数/全量；按 (sha256, 地址) 缓存到 `cache/`，命中在 `--json.note` 标记 |
+| `decompile.py` | Ghidra headless 单函数/全量；按 (sha256, 地址/符号, 装载基址) 缓存到 `cache/`，命中在 `--json.note` 标记；file_offset 在 CLI 现算 |
+| `aot.py` | blutter 定位/初始化/调用与产物校验（`re setup --blutter` / `re aot`）；仅 Android arm64，首次按 Dart 版本构建 |
 | `image.py` | 段表模型（合并/空洞/摊平，`MAX_FLAT=64MiB`） |
 | `hexfile.py` | Intel HEX / S-record 解析 |
 | `firmware.py` | 文件 → Image（裸 bin 需 `--base`） |
@@ -74,7 +75,7 @@
 - 引擎：`engines.require(name)` / `rizin_path()` / `jadx_path()` / `apktool_path()`；缺就 `ReError(code=3)` 并给安装命令。
 - 测试：`tests/` 用 pytest；样本现场构造，不放二进制；在技能目录执行 `.venv\Scripts\python.exe -m pytest -q`（先 `.venv\Scripts\pip install -e ".[test]"`）。
 - 数据：`%LOCALAPPDATA%\dsh-re`（`DSH_RE_DATA` 可改）；engines/ tools/ 不进仓库。
-- 依赖：`pyproject.toml` 5 个运行时依赖（pefile/pyelftools/capstone/zstandard/pyserial）；test extra 含 pytest + 可选依赖（keystone-engine/unicorn/lief），另有 `asm`/`emu`/`lief` 三个可选 extra。
+- 依赖：`pyproject.toml` 6 个运行时依赖（pefile/pyelftools/capstone/zstandard/pyserial/requests）；test extra 含 pytest + 可选依赖（keystone-engine/unicorn/lief），另有 `asm`/`emu`/`lief` 三个可选 extra。
 
 ## 6. 验收命令
 

@@ -11,7 +11,7 @@ python -m venv "%VENV%"
 if errorlevel 1 goto venv_fail
 
 :have_venv
-"%PY%" -c "import pefile, elftools, capstone, zstandard, serial" 2>nul
+"%PY%" -c "import pefile, elftools, capstone, zstandard, serial, requests" 2>nul
 if not errorlevel 1 goto ready
 echo re: installing dependencies... 1>&2
 "%PY%" -m pip install -q --upgrade pip 1>&2

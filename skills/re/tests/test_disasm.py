@@ -19,6 +19,12 @@ from pwre.errors import ReError  # noqa: E402
 
 
 class RizinJsonTests(unittest.TestCase):
+    def test_empty_output_is_allowed_only_when_requested(self):
+        with mock.patch.object(disasm, "_rizin", return_value=""):
+            with self.assertRaises(ReError):
+                disasm._rizin_json(["x"])
+            self.assertEqual(disasm._rizin_json(["x"], allow_empty=True), [])
+
     def test_many_log_brackets_still_parses_with_bounded_work(self):
         """日志前缀含大量 '['（>8）时仍解析出 list，且累计解码工作量受预算约束。"""
         rows = [{"offset": i, "disasm": "nop"} for i in range(4)]
@@ -133,6 +139,26 @@ class AddressFileOffsetTests(unittest.TestCase):
         with mock.patch.object(disasm, "_rizin_json", return_value=[row]):
             rows = disasm.dis(pe, 0x140001000, None, 1, None, None, None)
         self.assertEqual(rows[0]["file_offset"], 0x200)
+
+    def test_xref_and_function_rows_carry_file_offsets(self):
+        pe = Path(__file__).resolve().parent / "fixtures" / "peinject" / "min_pe64.exe"
+        func_rows = [{"name": "fcn.140001000", "offset": 0x140001000, "size": 6, "nbbs": 1}]
+        with mock.patch.object(disasm, "_rizin_json", return_value=func_rows):
+            rows, total = disasm.functions(pe, limit=10, arch=None, bits=None, deep=False,
+                                           force=False, base=None, timeout=None)
+        self.assertEqual(total, 1)
+        self.assertEqual(rows[0]["file_offset"], 0x200)
+        xref_rows = [{"from": 0x140001000, "to": 0x140001005, "type": "call", "opcode": "bl"}]
+        with mock.patch.object(disasm, "_rizin_json", return_value=xref_rows):
+            rows = disasm.xrefs(pe, 0x140001000)
+        self.assertEqual(rows[0]["from_file_offset"], 0x200)
+        self.assertEqual(rows[0]["to_file_offset"], 0x205)
+
+    def test_pe_base_is_rejected_to_avoid_mixed_address_semantics(self):
+        pe = Path(__file__).resolve().parent / "fixtures" / "peinject" / "min_pe64.exe"
+        with self.assertRaises(ReError) as caught:
+            disasm.functions(pe, base=0x10000000)
+        self.assertEqual(caught.exception.code, 2)
 
 
 if __name__ == "__main__":

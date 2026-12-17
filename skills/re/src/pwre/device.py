@@ -178,8 +178,15 @@ def _env(require_java: bool = True) -> dict:
     return env
 
 
-def _avd_for_serial(serial: str) -> str | None:
-    result = _run([adb_path(), "-s", serial, "emu", "avd", "name"], timeout=30, check=False)
+def _adb_budget(timeout: float, deadline: float | None) -> float:
+    if deadline is None:
+        return timeout
+    return max(0.1, min(timeout, deadline - time.monotonic()))
+
+
+def _avd_for_serial(serial: str, timeout: float = 30, deadline: float | None = None) -> str | None:
+    result = _run([adb_path(), "-s", serial, "emu", "avd", "name"],
+                  timeout=_adb_budget(timeout, deadline), check=False)
     for line in (result.stdout or "").splitlines():
         text = line.strip()
         if text and text != "OK":
@@ -187,9 +194,11 @@ def _avd_for_serial(serial: str) -> str | None:
     return None
 
 
-def list_adb_devices() -> list[dict]:
+def list_adb_devices(timeout: float = 30, deadline: float | None = None) -> list[dict]:
     """所有 adb 设备：模拟器（emulator=true，带 AVD 名）与真机（emulator=false）。"""
-    result = _run([adb_path(), "devices", "-l"], timeout=30)
+    if deadline is not None and time.monotonic() >= deadline:
+        return []
+    result = _run([adb_path(), "devices", "-l"], timeout=_adb_budget(timeout, deadline))
     rows = []
     for line in (result.stdout or "").splitlines():
         text = line.strip()
@@ -200,19 +209,22 @@ def list_adb_devices() -> list[dict]:
             continue
         serial, state = parts[0], parts[1]
         emulator = re.fullmatch(r"emulator-\d+", serial) is not None
-        rows.append({"serial": serial, "avd": _avd_for_serial(serial) if emulator else None,
+        avd = None
+        if emulator and (deadline is None or time.monotonic() < deadline):
+            avd = _avd_for_serial(serial, timeout=timeout, deadline=deadline)
+        rows.append({"serial": serial, "avd": avd,
                      "state": state, "emulator": emulator})
     return rows
 
 
-def list_running() -> list[dict]:
+def list_running(timeout: float = 30, deadline: float | None = None) -> list[dict]:
     """运行中的模拟器（AVD 生命周期只看它们；真机见 list_adb_devices）。"""
     return [{"serial": row["serial"], "avd": row["avd"], "state": row["state"]}
-            for row in list_adb_devices() if row["emulator"]]
+            for row in list_adb_devices(timeout=timeout, deadline=deadline) if row["emulator"]]
 
 
-def running_serial(name: str) -> str | None:
-    for row in list_running():
+def running_serial(name: str, timeout: float = 30, deadline: float | None = None) -> str | None:
+    for row in list_running(timeout=timeout, deadline=deadline):
         if row["avd"] == name:
             return row["serial"]
     return None
@@ -263,8 +275,8 @@ class AvdDevice:
         return _run([adb_path(), "-s", self._serial(), *[str(item) for item in args]],
                     timeout=timeout, check=check)
 
-    def _prop(self, key: str) -> str | None:
-        return (self.adb(["shell", "getprop", key], check=False).stdout or "").strip() or None
+    def _prop(self, key: str, timeout: float = 60) -> str | None:
+        return (self.adb(["shell", "getprop", key], timeout=timeout, check=False).stdout or "").strip() or None
 
     def booted(self) -> bool:
         serial = running_serial(self.name) or self.serial
@@ -273,33 +285,85 @@ class AvdDevice:
         self.serial = serial
         return self._prop("sys.boot_completed") == "1"
 
+    def _adb_state(self, serial: str, timeout: float = 5) -> str:
+        try:
+            result = _run([adb_path(), "-s", serial, "get-state"], timeout=timeout, check=False)
+        except ReError:
+            return "timeout"
+        text = ((result.stdout or "") + (result.stderr or "")).lower()
+        if result.returncode == 0 and "device" in text:
+            return "device"
+        for state in ("unauthorized", "offline", "bootloader", "recovery", "sideload"):
+            if state in text:
+                return state
+        return "unknown"
+
+    def _wait_online(self, timeout: float = 60) -> str:
+        """等 adb 进入 device 状态；每次调用按剩余时间截断，不用阻塞式 wait-for-device。"""
+        deadline = time.monotonic() + timeout
+        serial = self._serial()
+        last = "unknown"
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            last = self._adb_state(serial, timeout=min(5.0, max(0.1, remaining)))
+            if last == "device":
+                return serial
+            time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+        raise DeviceError(f"{self.name}（{serial}）在 {timeout}s 内不在 adb device 状态：{last}",
+                          hint="检查 adb 设备是否 offline/unauthorized；重插或 adb kill-server 后重试", code=1)
+
     def wait_boot(self, timeout=180, process=None) -> None:
         deadline = time.monotonic() + timeout
-        serial = self.serial or running_serial(self.name)
-        while not serial and time.monotonic() < deadline:
-            if process is not None and process.poll() is not None:
-                raise DeviceError(
-                    f"模拟器进程在启动完成前退出（退出码 {process.returncode}）",
-                    hint=f"看日志 {_log_path(self.name)}：{_log_tail(_log_path(self.name))}", code=1)
-            time.sleep(1)
-            serial = running_serial(self.name)
-        if not serial:
-            raise DeviceError(f"{self.name} 在 {timeout}s 内没有出现在 adb 里",
-                              hint=f"看模拟器日志 {_log_path(self.name)}：{_log_tail(_log_path(self.name))}",
-                              code=1)
-        self.serial = serial
-        remaining = max(1.0, deadline - time.monotonic())
-        _run([adb_path(), "-s", serial, "wait-for-device"], timeout=remaining)
+        last_state = "未注册"
         while time.monotonic() < deadline:
-            if self._prop("sys.boot_completed") == "1":
-                return
             if process is not None and process.poll() is not None:
                 raise DeviceError(
                     f"模拟器进程在启动完成前退出（退出码 {process.returncode}）",
                     hint=f"看日志 {_log_path(self.name)}：{_log_tail(_log_path(self.name))}", code=1)
-            time.sleep(2)
-        raise DeviceError(f"{self.name} 在 {timeout}s 内没有 sys.boot_completed=1",
-                          hint=f"看模拟器日志 {_log_path(self.name)}；re dev status {self.name} 看串口",
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            budget = min(5.0, remaining)
+            serial = self.serial
+            state = None
+            if serial is None:
+                rows = []
+                try:
+                    rows = list_adb_devices(timeout=budget, deadline=deadline)
+                except ReError as exc:
+                    last_state = f"adb 列表失败：{exc.message[:80]}"
+                if rows:
+                    match = next((row for row in rows if row.get("avd") == self.name), None)
+                    if match:
+                        serial = match["serial"]
+                        state = match.get("state")
+                        self.serial = serial
+                    else:
+                        bad = next((row for row in rows if row.get("emulator")
+                                    and row.get("state") in
+                                    ("offline", "unauthorized", "bootloader", "recovery", "sideload")), None)
+                        if bad:
+                            last_state = f"{bad['state']}（{bad['serial']}）"
+            if serial:
+                self.serial = serial
+                if state is None:
+                    state = self._adb_state(serial, timeout=min(5.0, max(0.1, deadline - time.monotonic())))
+                last_state = state
+                if state == "device":
+                    try:
+                        if self._prop("sys.boot_completed", timeout=min(5.0, max(0.1, deadline - time.monotonic()))) == "1":
+                            return
+                    except ReError as exc:
+                        last_state = f"getprop 失败: {exc.message}"
+            if process is not None and process.poll() is not None:
+                raise DeviceError(
+                    f"模拟器进程在启动完成前退出（退出码 {process.returncode}）",
+                    hint=f"看日志 {_log_path(self.name)}：{_log_tail(_log_path(self.name))}", code=1)
+            time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+        raise DeviceError(f"{self.name} 在 {timeout}s 内没有 sys.boot_completed=1（最后 adb 状态：{last_state}）",
+                          hint=f"看模拟器日志 {_log_path(self.name)}；re dev status {self.name} 看串口/ABI",
                           code=1)
 
     def abi(self) -> str:
@@ -386,7 +450,7 @@ class AvdDevice:
         if "cannot run as root" in text or "not allowed" in text:
             raise DeviceError(f"{self.name} 的镜像不允许 adb root",
                               hint="google_play 镜像锁死 root；用 google_apis 镜像重建 AVD", code=1)
-        _run([adb_path(), "-s", serial, "wait-for-device"], timeout=60)
+        self._wait_online(60)
         ident = self.adb(["shell", "id"], check=False)
         if "uid=0" not in (ident.stdout or ""):
             raise DeviceError(f"adb root 后仍不是 root：{(ident.stdout or result.stdout or '').strip()[:120]}",

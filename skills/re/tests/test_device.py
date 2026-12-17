@@ -157,7 +157,7 @@ def test_create_refuses_existing_avd_without_force(sdk, avd_home, monkeypatch):
 
 def test_start_builds_emulator_command_and_waits(sdk, avd_home, tmp_path, monkeypatch):
     make_avd(avd_home, "pixel")
-    monkeypatch.setattr(device, "running_serial", lambda name: None)
+    monkeypatch.setattr(device, "running_serial", lambda name, timeout=30: None)
     monkeypatch.setattr(device, "_log_path", lambda name: tmp_path / "emu.log")
     popped, waited = {}, {}
     monkeypatch.setattr(device.subprocess, "Popen",
@@ -172,31 +172,96 @@ def test_start_builds_emulator_command_and_waits(sdk, avd_home, tmp_path, monkey
 
 
 def test_wait_boot_requires_boot_completed(sdk, monkeypatch):
-    fake = Fake(lambda cmd, kw: (0, "0\n", ""))
+    def handler(cmd, kw):
+        if "get-state" in cmd:
+            return 0, "device\n", ""
+        if "getprop" in cmd:
+            return 0, "0\n", ""
+        return 0, "", ""
+
+    fake = Fake(handler)
     monkeypatch.setattr(device, "_run", fake)
     with pytest.raises(device.DeviceError) as err:
         device.AvdDevice("pixel", serial="emulator-5554").wait_boot(timeout=0)
     assert err.value.code == 1
     assert "boot_completed" in err.value.message
-    fake = Fake(lambda cmd, kw: (0, "1\n", ""))
+    def online(cmd, kw):
+        if "get-state" in cmd:
+            return 0, "device\n", ""
+        if "getprop" in cmd:
+            return 0, "1\n", ""
+        return 0, "", ""
+    fake = Fake(online)
     monkeypatch.setattr(device, "_run", fake)
     device.AvdDevice("pixel", serial="emulator-5554").wait_boot(timeout=5)
-    assert fake.find("wait-for-device")
+    assert fake.find("get-state") and not fake.find("wait-for-device")
 
 
 def test_wait_boot_waits_for_delayed_adb_registration(sdk, monkeypatch):
     monkeypatch.setattr(device.time, "sleep", lambda seconds: None)
-    values = iter([None, "emulator-5554"])
-    monkeypatch.setattr(device, "running_serial", lambda name: next(values, "emulator-5554"))
-    fake = Fake(lambda cmd, kw: (0, "1\n", ""))
+    values = iter([[], [{"serial": "emulator-5554", "avd": "pixel", "state": "device"}]])
+    monkeypatch.setattr(device, "list_adb_devices",
+                        lambda timeout=30, deadline=None: next(values, []))
+    def handler(cmd, kw):
+        if "get-state" in cmd:
+            return 0, "device\n", ""
+        if "getprop" in cmd:
+            return 0, "1\n", ""
+        return 0, "", ""
+    fake = Fake(handler)
     monkeypatch.setattr(device, "_run", fake)
     device.AvdDevice("pixel").wait_boot(timeout=5)
-    assert fake.find("wait-for-device")
+    assert fake.find("getprop") and not fake.find("wait-for-device")
+
+
+def test_adb_state_reports_unauthorized_and_offline(sdk, monkeypatch):
+    dev = device.AvdDevice("pixel", serial="emulator-5554")
+    monkeypatch.setattr(device, "_run", Fake(lambda cmd, kw: (1, "", "error: device unauthorized")))
+    assert dev._adb_state("emulator-5554") == "unauthorized"
+    monkeypatch.setattr(device, "_run", Fake(lambda cmd, kw: (1, "", "error: device offline")))
+    assert dev._adb_state("emulator-5554") == "offline"
+
+
+def test_wait_boot_bounds_each_adb_probe(sdk, monkeypatch):
+    def handler(cmd, kw):
+        if "get-state" in cmd:
+            return 0, "device\n", ""
+        if "getprop" in cmd:
+            return 0, "1\n", ""
+        return 0, "", ""
+    fake = Fake(handler)
+    monkeypatch.setattr(device, "_run", fake)
+    device.AvdDevice("pixel", serial="emulator-5554").wait_boot(timeout=5)
+    assert fake.calls and all(call["timeout"] <= 5 for call in fake.calls)
+    assert not fake.find("wait-for-device")
+
+
+def test_wait_boot_reports_offline_unmapped_emulator(sdk, monkeypatch):
+    monkeypatch.setattr(device.time, "sleep", lambda seconds: None)
+    rows = [{"serial": "emulator-5554", "avd": None, "state": "offline", "emulator": True}]
+    monkeypatch.setattr(device, "list_adb_devices", lambda timeout=30, deadline=None: rows)
+    with pytest.raises(device.DeviceError) as err:
+        device.AvdDevice("pixel").wait_boot(timeout=0.05)
+    assert "offline" in err.value.message
+
+
+def test_list_adb_devices_applies_deadline_to_each_call(sdk, monkeypatch):
+    def handler(cmd, kw):
+        if "devices" in cmd:
+            return 0, "List of devices attached\n" + "\n".join(
+                f"emulator-555{i} offline" for i in range(3)) + "\n", ""
+        return 0, "avd\n", ""
+    fake = Fake(handler)
+    monkeypatch.setattr(device, "_run", fake)
+    deadline = device.time.monotonic() + 0.5
+    device.list_adb_devices(timeout=5, deadline=deadline)
+    assert len(fake.calls) >= 4
+    assert all(call["timeout"] <= 0.6 for call in fake.calls)
 
 
 def test_wait_boot_reports_process_exit_early(sdk, tmp_path, monkeypatch):
     monkeypatch.setattr(device.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(device, "running_serial", lambda name: None)
+    monkeypatch.setattr(device, "running_serial", lambda name, timeout=30: None)
     monkeypatch.setattr(device, "_log_path", lambda name: tmp_path / "emu.log")
     (tmp_path / "emu.log").write_text("emulator: boom\n", encoding="utf-8")
     process = type("P", (), {"poll": lambda self: 1, "returncode": 1})()
@@ -208,7 +273,7 @@ def test_wait_boot_reports_process_exit_early(sdk, tmp_path, monkeypatch):
 
 def test_wait_boot_reports_process_exit_after_serial(sdk, monkeypatch):
     monkeypatch.setattr(device.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(device, "running_serial", lambda name: "emulator-5554")
+    monkeypatch.setattr(device, "running_serial", lambda name, timeout=30: "emulator-5554")
     monkeypatch.setattr(device, "_run", Fake(lambda cmd, kw: (0, "0\n", "")))
     process = type("P", (), {"poll": lambda self: 1, "returncode": 1})()
     with pytest.raises(device.DeviceError) as err:
@@ -219,7 +284,7 @@ def test_wait_boot_reports_process_exit_after_serial(sdk, monkeypatch):
 
 def test_get_explicit_physical_serial_and_state_guard(sdk, monkeypatch):
     monkeypatch.setattr(device, "list_avds", lambda: [])
-    monkeypatch.setattr(device, "list_adb_devices", lambda: [
+    monkeypatch.setattr(device, "list_adb_devices", lambda timeout=30, deadline=None: [
         {"serial": "R58M1234", "avd": None, "state": "device", "emulator": False},
         {"serial": "OFFLINE", "avd": None, "state": "offline", "emulator": False},
     ])
@@ -233,7 +298,7 @@ def test_get_explicit_physical_serial_and_state_guard(sdk, monkeypatch):
 
 
 def test_physical_booted_uses_explicit_serial(sdk, monkeypatch):
-    monkeypatch.setattr(device, "running_serial", lambda name: None)
+    monkeypatch.setattr(device, "running_serial", lambda name, timeout=30: None)
     monkeypatch.setattr(device, "_run", Fake(lambda cmd, kw: (0, "1\n", "")))
     dev = device.AvdDevice("R58M1234", "R58M1234")
     assert dev.booted()
@@ -265,18 +330,18 @@ def test_create_arm_image_on_x86_host_is_rejected(sdk, monkeypatch):
 
 
 def test_stop_kills_only_this_avd(sdk, monkeypatch):
-    monkeypatch.setattr(device, "running_serial", lambda name: "emulator-5554")
-    monkeypatch.setattr(device, "list_running", lambda: [])
+    monkeypatch.setattr(device, "running_serial", lambda name, timeout=30: "emulator-5554")
+    monkeypatch.setattr(device, "list_running", lambda timeout=30, deadline=None: [])
     fake = Fake()
     monkeypatch.setattr(device, "_run", fake)
     device.AvdDevice("pixel").stop()
     assert fake.find("emu", "kill")[0]["cmd"][:3][1:] == ["-s", "emulator-5554"]
-    monkeypatch.setattr(device, "running_serial", lambda name: None)
+    monkeypatch.setattr(device, "running_serial", lambda name, timeout=30: None)
     device.AvdDevice("pixel").stop()  # 没运行就只报警告，不抛
 
 
 def test_status_is_honest_when_not_running(sdk, monkeypatch):
-    monkeypatch.setattr(device, "running_serial", lambda name: None)
+    monkeypatch.setattr(device, "running_serial", lambda name, timeout=30: None)
     assert device.AvdDevice("pixel").status() == {
         "name": "pixel", "serial": None, "booted": False, "abi": None, "api": None
     }
@@ -331,6 +396,21 @@ def test_root_reports_locked_image(sdk, monkeypatch):
     assert "root" in err.value.message
 
 
+def test_root_polls_online_without_wait_for_device(sdk, monkeypatch):
+    def handler(cmd, kw):
+        if "root" in cmd:
+            return 0, "restarting adbd as root\n", ""
+        if "get-state" in cmd:
+            return 0, "device\n", ""
+        if "id" in cmd:
+            return 0, "uid=0(root) gid=0(root)\n", ""
+        return 0, "", ""
+    fake = Fake(handler)
+    monkeypatch.setattr(device, "_run", fake)
+    device.AvdDevice("pixel", serial="emulator-5554").root()
+    assert fake.find("get-state") and not fake.find("wait-for-device")
+
+
 def test_ca_pushes_and_prints_manual_steps(sdk, tmp_path, monkeypatch, capsys):
     pem = tmp_path / "ca.pem"
     pem.write_text("x")
@@ -356,7 +436,7 @@ def test_snapshot_save_and_load(sdk, monkeypatch):
 
 def test_get_refuses_to_guess_between_devices(sdk, monkeypatch):
     monkeypatch.setattr(device, "list_avds", lambda: ["a", "b"])
-    monkeypatch.setattr(device, "list_running", lambda: [
+    monkeypatch.setattr(device, "list_running", lambda timeout=30, deadline=None: [
         {"serial": "emulator-5554", "avd": "a", "state": "device"},
         {"serial": "emulator-5556", "avd": "b", "state": "device"},
     ])
@@ -399,10 +479,10 @@ def test_doctor_exit_0_when_core_tools_ready(sdk, avd_home, monkeypatch, capsys)
 def test_list_shows_avds_and_running_state(sdk, avd_home, monkeypatch, capsys):
     make_avd(avd_home, "pixel")
     make_avd(avd_home, "arm28")
-    monkeypatch.setattr(device, "list_running", lambda: [
+    monkeypatch.setattr(device, "list_running", lambda timeout=30, deadline=None: [
         {"serial": "emulator-5554", "avd": "pixel", "state": "device"},
     ])
-    monkeypatch.setattr(device, "list_adb_devices", lambda: [
+    monkeypatch.setattr(device, "list_adb_devices", lambda timeout=30, deadline=None: [
         {"serial": "emulator-5554", "avd": "pixel", "state": "device", "emulator": True},
         {"serial": "R58M1234", "avd": None, "state": "device", "emulator": False},
     ])

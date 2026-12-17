@@ -4,12 +4,13 @@ import argparse
 import datetime as _dt
 import importlib
 import os
+import re
 import shutil
 import sys
 import time
 from pathlib import Path
 
-from . import __version__, apk, armvec, blob, chip, decompile, diff, disasm, emu, engines, firmware, fwmap, gate, hexfile, mem, native, patch, peres, proto, repack, scan, serialport, unpack
+from . import __version__, aot, apk, armvec, blob, chip, decompile, diff, disasm, emu, engines, firmware, fwmap, gate, hexfile, mem, native, patch, peres, proto, repack, scan, serialport, unpack
 from .detect import FileInfo, entropy, packer_name, packed_reasons, sniff
 from .errors import ReError
 from .fread import read_limited
@@ -196,6 +197,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-cache", action="store_true", help="不走反编译缓存，强制重新分析")
     p.set_defaults(func=cmd_decompile)
 
+    p = sub.add_parser("aot", help="Flutter/Dart AOT 分析（调用 blutter；首次按 Dart 版本构建）")
+    p.add_argument("path", help="APK，或同时含 libapp.so/libflutter.so 的 Android arm64 目录")
+    p.add_argument("-o", "--out", default=None, help="输出目录（默认 <path>_aot）")
+    p.add_argument("--rebuild", action="store_true", help="强制重建 blutter/Dart VM")
+    p.add_argument("--no-analysis", action="store_true", help="不构建代码分析（更快）")
+    p.add_argument("--dart-version", default=None, help="没有 libflutter 时的目标 Dart 版本，如 3.4.2_android_arm64")
+    p.add_argument("--timeout", type=int, default=3600, help="总超时秒数（默认 3600）")
+    p.set_defaults(func=cmd_aot)
+
     p = sub.add_parser("emu", help="模拟执行一段代码，回答函数返回什么（Unicorn，可选）")
     p.add_argument("path")
     p.add_argument("--at", type=_number, default=0, help="代码起点（文件内偏移，默认 0）")
@@ -340,7 +350,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ghidra", action="store_true", help="反编译器（re decompile 必需，会自动带 JDK）")
     p.add_argument("--java", action="store_true", help="装 JDK（版本按 Ghidra 要求，当前 25）")
     p.add_argument("--buildtools", action="store_true", help="装 Android build-tools（apksigner/zipalign）")
-    p.add_argument("--all", action="store_true", help="装齐 java + rizin + ghidra")
+    p.add_argument("--blutter", action="store_true", help="Flutter/Dart AOT 分析器（re aot 用；需 CMake/Ninja/编译器）")
+    p.add_argument("--all", action="store_true", help="装齐 java + rizin + ghidra + blutter")
     p.set_defaults(func=cmd_setup)
 
     # 四簇（设备/插桩/抓包/证据）各自带 add_parser；模块没合入时给个明确的骨架，
@@ -637,14 +648,19 @@ def cmd_funcs(args):
     rows.sort(key=lambda row: row.get("size", 0) or 0, reverse=True)
     rows = rows[: args.limit]
     lines = [f"函数     {total} 个" + (f"，按大小列前 {len(rows)}" if total > len(rows) else "")]
+    if rows:
+        lines.append("地址        文件偏移      大小        基本块  名字")
     for row in rows:
         name = row.get("name", "?")
+        off = row.get("file_offset")
+        off_text = f"{off:#010x}" if isinstance(off, int) else "-"
         lines.append(
-            f"  {row.get('offset', 0):#010x}  {row.get('size', 0):>7,} 字节  "
+            f"  {row.get('offset', 0):#010x}  {off_text:<12}  {row.get('size', 0):>7,} 字节  "
             f"bb {row.get('nbbs', 0):<3} {name}"
         )
         row["name_source"] = _name_source(name, "rizin")
-    payload = {"path": str(path), "total": total, "functions": rows}
+    payload = {"path": str(path), "total": total, "functions": rows,
+               "address_semantics": "offset 是地址；file_offset 是文件内偏移"}
     if total > len(rows):
         payload["status"] = "partial"
         payload["partial_reason"] = (
@@ -658,9 +674,17 @@ def cmd_xref(args):
     path = Path(args.path)
     rows = disasm.xrefs(path, args.at, args.arch, args.bits, deep=args.deep, force=args.force, base=getattr(args, "base", None), timeout=getattr(args, "timeout", None))
     lines = [f"引用     0x{args.at:x} 的位置共 {len(rows)} 处"]
+    if rows:
+        lines.append("引用地址      文件偏移      类型     指令")
     for row in rows:
-        lines.append(f"  {row.get('from', 0):#010x}  {row.get('type', ''):<8} {row.get('opcode', '')}")
-    payload = {"path": str(path), "at": args.at, "xrefs": rows}
+        off = row.get("from_file_offset")
+        off_text = f"{off:#010x}" if isinstance(off, int) else "-"
+        lines.append(f"  {row.get('from', 0):#010x}  {off_text:<12}  {row.get('type', ''):<8} {row.get('opcode', '')}")
+    at_off = disasm._address_file_offsets(
+        path, [args.at], kind=sniff(path).kind, base=getattr(args, "base", None)
+    ).get(args.at)
+    payload = {"path": str(path), "at": args.at, "at_file_offset": at_off, "xrefs": rows,
+               "address_semantics": "from/to 是地址；from_file_offset 是文件内偏移"}
     if not rows:
         lines.append("这不证明没有引用（静态覆盖有限）")
         payload["note"] = "这不证明没有引用（静态覆盖有限）"
@@ -679,10 +703,36 @@ def cmd_decompile(args):
     path = Path(args.path)
     result = decompile.decompile(path, args.at, args.sym, args.base,
                                  timeout=args.timeout, use_cache=not getattr(args, "no_cache", False))
-    lines = [f"函数     {result['name']} @ {result['entry']}", "", result["c"]]
+    entry_addr = _entry_address(result.get("entry"))
+    file_offset = None
+    if entry_addr is not None:
+        file_offset = disasm._address_file_offsets(
+            path, [entry_addr], kind=sniff(path).kind, base=args.base
+        ).get(entry_addr)
+    result["file_offset"] = file_offset
+    lines = [f"函数     {result['name']} @ {result['entry']}"]
+    if file_offset is not None:
+        lines.append(f"文件偏移 {file_offset:#010x}")
+    else:
+        lines.append("文件偏移 -（不可映射）")
+    lines += ["", result["c"]]
     result["name_source"] = "确认" if getattr(args, "sym", None) else _name_source(result.get("name"), "ghidra")
-    emit(args, lines, {"path": str(path), **result})
+    emit(args, lines, {"path": str(path), "address_semantics": "entry 是地址；file_offset 是文件内偏移",
+                       **result})
     return 0
+
+
+def _entry_address(value) -> int | None:
+    """解析 Ghidra 返回的 entry 字符串（可能是 00401000 / 0x140001000 / 带地址空间前缀）。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if ":" in text:
+        text = text.rsplit(":", 1)[-1]
+    try:
+        return int(text, 16)
+    except ValueError:
+        return None
 
 
 def cmd_emu(args):
@@ -801,6 +851,19 @@ def cmd_proto(args):
     return 0
 
 
+def cmd_aot(args):
+    result = aot.run(args.path, args.out, rebuild=args.rebuild, no_analysis=args.no_analysis,
+                     dart_version=args.dart_version, timeout=args.timeout)
+    lines = [
+        f"blutter  {result['blutter']}",
+        f"输入     {result['source']}",
+        f"输出     {result['out']}",
+        "产物     " + "、".join(result["artifacts"]),
+    ]
+    emit(args, lines, result)
+    return 0
+
+
 def cmd_decompile_all(args):
     path = Path(args.path)
     out = Path(args.out) if args.out else path.with_suffix(".all.c")
@@ -808,12 +871,49 @@ def cmd_decompile_all(args):
         raise ReError(f"目标已存在：{out}", hint="换个 -o，或加 --force 覆盖")
     stat = decompile.decompile_all(path, out, args.base, timeout=args.timeout)
     lines = [f"输出     {out}", f"函数     {stat['ok']}/{stat['total']}（成功/总数）"]
+    offsets_path = None
+    if out.is_file():
+        offsets_path = out.with_name(out.name + ".offsets.tsv")
+        entries = _read_dumpall_entries(out)
+        mapping = disasm._address_file_offsets(
+            path, [entry for _, entry in entries], kind=sniff(path).kind,
+            base=getattr(args, "base", None),
+        )
+        with open(offsets_path, "w", encoding="utf-8") as fh:
+            fh.write("name\tentry\tfile_offset\n")
+            for name, entry in entries:
+                off = mapping.get(entry)
+                fh.write(f"{name}\t{entry:#x}\t{off:#x}\n" if isinstance(off, int)
+                         else f"{name}\t{entry:#x}\t-\n")
+        lines.append(f"偏移     {offsets_path}（{len(entries)} 个函数）")
     if stat["failures"]:
         lines.append(f"失败     {len(stat['failures'])} 个，详见 --json")
     payload = {"path": str(path), "out": str(out),
-               "stat": f"{stat['ok']}/{stat['total']}", **stat}
+               "stat": f"{stat['ok']}/{stat['total']}",
+               "address_semantics": "函数注释中的 @ 后是地址；offsets.tsv 给文件内偏移",
+               **stat}
+    if offsets_path is not None:
+        payload["offsets"] = str(offsets_path)
     emit(args, lines, payload)
     return 0
+
+
+def _read_dumpall_entries(path: Path) -> list[tuple[str, int]]:
+    """从 DumpAll 的 // === name @ entry size=.. 注释提取函数地址（不把整个 C 读进内存）。"""
+    entries: list[tuple[str, int]] = []
+    pattern = re.compile(r"^// === (.*) @ (.*) size=")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                match = pattern.match(line)
+                if not match:
+                    continue
+                addr = _entry_address(match.group(2))
+                if addr is not None:
+                    entries.append((match.group(1), addr))
+    except OSError:
+        return []
+    return entries
 
 
 def cmd_fwmap(args):
@@ -1358,12 +1458,17 @@ def _apk_items() -> list[dict]:
         if item["ok"] and item["item"] in ("frida", "mitmproxy"):
             try:
                 if item["item"] == "frida":
-                    host, server = dyn.ensure_frida()
-                    item["path"] = f"{host}（server {server}）"
+                    host, _ = dyn.ensure_frida()
+                    files = dyn.server_files(host)
+                    item["path"] = (f"{host}（server {host}，缓存 {len(files)} 个 ABI）"
+                                    if files else f"{host}（server 未下载；re dyn 自动获取）")
                 else:
                     item["path"] = f"mitmproxy {metadata.version('mitmproxy')}"
             except (ReError, metadata.PackageNotFoundError) as exc:
                 item.update(ok=False, path=None, hint=getattr(exc, "hint", None) or str(exc))
+    blutter = engines.blutter_path()
+    items.append({"item": "blutter", "ok": bool(blutter), "path": blutter,
+                  "required": False, "hint": "re setup --blutter"})
     return items
 
 def _doctor_apk(args) -> int:
@@ -1537,13 +1642,13 @@ def cmd_serial(args):
 def cmd_setup(args):
     names = []
     if args.all:
-        names = ["java", "rizin", "ghidra"]
+        names = ["java", "rizin", "ghidra", "blutter"]
     else:
-        for name in ("rizin", "ghidra", "java", "buildtools"):
+        for name in ("rizin", "ghidra", "java", "buildtools", "blutter"):
             if getattr(args, name):
                 names.append(name)
     if not names:
-        raise ReError("没说装什么", hint="用 --rizin / --ghidra / --java / --buildtools / --all")
+        raise ReError("没说装什么", hint="用 --rizin / --ghidra / --java / --buildtools / --blutter / --all")
     code = engines.setup(names)
     if code == 0:
         print("装好了。运行 `re doctor` 复核。")

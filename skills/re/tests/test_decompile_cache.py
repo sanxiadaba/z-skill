@@ -73,6 +73,11 @@ class DecompileCacheTests(unittest.TestCase):
         decompile.decompile(self.target, 0x2000, None, None)
         self.assertEqual(len(self.calls), 2)
 
+    def test_cache_key_includes_load_base(self):
+        decompile.decompile(self.target, 0x1000, None, None)
+        decompile.decompile(self.target, 0x1000, None, 0x400000)
+        self.assertEqual(len(self.calls), 2)
+
     def test_needs_at_or_sym(self):
         with self.assertRaises(ReError):
             decompile.decompile(self.target, None, None, None)

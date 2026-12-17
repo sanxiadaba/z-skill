@@ -48,6 +48,8 @@ Linux / macOS 把 `.venv\Scripts` 换成 `.venv/bin`，`.\\re.cmd` 换成 `./re.
 .\re.cmd dis     firmware.hex --at 0x08000114 -n 20
 .\re.cmd unpack  app.exe -o out   # 剥包；UPX 壳直接脱
 .\re.cmd apk     app.apk          # 包名、框架、加固、原生库、SDK 线索
+.\re.cmd setup --blutter          # Flutter/Dart AOT 分析器（首次 aot 还会按 Dart 版本构建）
+.\re.cmd aot     app.apk -o app_aot   # Android arm64 Flutter AOT：asm/、objs.txt、pp.txt
 .\re.cmd chip    --compare firmware.hex   # 芯片里是不是这一版
 .\re.cmd serial  -p COM11 --loopback      # 串口短接/接线自检
 ```
@@ -63,9 +65,10 @@ Linux / macOS 把 `.venv\Scripts` 换成 `.venv/bin`，`.\\re.cmd` 换成 `./re.
 
 ## 引擎与数据
 
-`setup --rizin` 约 110 MB，`setup --ghidra` 约 570 MB（另外按需下 JDK，约 200 MB）。
+`setup --rizin` 约 110 MB，`setup --ghidra` 约 570 MB（另外按需下 JDK，约 200 MB）；`setup --blutter`
+克隆 blutter 并准备 ICU/Capstone，首次 `re aot` 还会按目标 Dart 版本构建 Dart VM（需要 CMake/Ninja/MSVC 和网络）。
 下载支持断点续传与重试；网络慢可以设 `HTTPS_PROXY`。可选工具（`upx`/`apktool`/`jadx`）放进
-`%LOCALAPPDATA%\dsh-re\tools`，`re doctor` 会显示有没有。
+`%LOCALAPPDATA%\dsh-re\tools`，`re doctor` 会显示有没有；blutter 也在 `tools`，或用 `RE_BLUTTER_DIR` 指定已有 checkout。
 
 都装在 `%LOCALAPPDATA%\dsh-re`（`DSH_RE_DATA` 可改），不进仓库、不进 PATH，卸载删掉这个目录即可。
 

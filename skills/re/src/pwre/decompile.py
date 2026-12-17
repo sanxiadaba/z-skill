@@ -111,6 +111,9 @@ def _stage_dir() -> Path:
 def _prepare(path: Path, base: int | None, work: Path):
     """返回 (输入文件, loader 参数列表)。输入一律落在 work 里，绝不让 cmd 见到用户路径。"""
     kind = sniff(path).kind
+    if base is not None and kind in ("pe", "elf"):
+        raise ReError("PE/ELF 已自带装载地址，--base 只用于裸 BIN/HEX/SREC",
+                      hint="去掉 --base；要改装载地址请先确认格式语义", code=2)
     if kind in ("ihex", "srec"):
         image = firmware.load(path, base)
         flat_base, flat = image.to_flat()
@@ -234,10 +237,11 @@ def decompile(path: Path, at: int | None, sym: str | None, base: int | None,
     arg = f"0x{at:08x}" if at is not None else (f"sym:{sym}" if sym else "")
     if not arg:
         raise ReError("要给 --at 或 --sym", hint="先用 re fw / re funcs 找地址")
+    cache_key = arg if base is None else f"{arg}:base-{base:x}"
 
     sha = _sha256(path)
     if use_cache:
-        cached = _cache_read(sha, arg)
+        cached = _cache_read(sha, cache_key)
         if cached is not None:
             cached["note"] = "cache:命中（同一文件+函数；加 --no-cache 强制重算）"
             return cached
@@ -273,7 +277,7 @@ def decompile(path: Path, at: int | None, sym: str | None, base: int | None,
         _, name, entry = lines[0].split(" ", 2)
         result = {"name": name, "entry": entry.strip(), "c": "\n".join(lines[1:]).strip()}
         if use_cache:
-            _cache_write(sha, arg, result)
+            _cache_write(sha, cache_key, result)
             result["note"] = "cache:已写入（下次同文件同地址直接命中）"
         return result
     finally:

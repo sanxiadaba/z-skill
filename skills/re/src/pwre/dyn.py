@@ -1,5 +1,5 @@
 """frida 插桩层（按 frida 16.x 内置 Java bridge 写，不 require 任何 npm 包）：部署 server、起会话跑脚本（frida 惰性 import，缺了给 code=3）。"""
-import json, socket, sys, time
+import json, lzma, os, socket, sys, time
 from pathlib import Path
 from . import engines
 from .errors import ReError
@@ -15,7 +15,7 @@ def _frida():
         raise ReError("没有安装 frida 客户端，插桩不可用", hint=INSTALL, code=3) from exc
     return frida
 def ensure_frida() -> tuple[str, str]:
-    """(python 客户端版本, server 版本)。缺 frida → code=3；版本不一致直接报错。"""
+    """(python 客户端版本, 目标 server 版本)。只校验客户端；server 由 ensure_server 按 ABI 获取。"""
     frida = _frida()
     host = str(getattr(frida, "__version__", "") or "")
     if not host:
@@ -27,12 +27,7 @@ def ensure_frida() -> tuple[str, str]:
     if not host:
         raise ReError("读不到 frida 版本号，无法保证与 server 一致", hint=INSTALL, code=3)
     if int(host.split(".")[0]) >= 17: raise ReError("frida 17 把 Java bridge 拆成 npm 包，本簇脚本按 16.x 内置 Java 写", hint="pin frida==16.7.19 / frida-tools==13.7.1，server 也用 16.7.19", code=3)
-    root = engines.tools_dir() / "frida-server"
-    versions = sorted((p.name for p in root.iterdir() if p.is_dir()), reverse=True) if root.is_dir() else []
-    server = host if host in versions or not versions else versions[0]
-    if server != host:
-        raise ReError(f"frida 版本不一致：python 客户端 {host}，已下载的 server {server}", hint=f"两边必须完全相同：装 {host} 的 server 或 pip install frida=={server}", code=1)
-    return host, server
+    return host, host
 def _normalize_abi(abi) -> str:
     key = str(abi).strip().lower()
     if key not in ABI_ALIASES:
@@ -45,18 +40,105 @@ def server_path(version, abi) -> Path:
     if not path.is_file():
         raise ReError(f"没有 frida-server {version}（{abi}）：{path}", hint=f"从 https://github.com/frida/frida/releases/download/{version}/frida-server-{version}-android-{abi}.xz 取，xz -d 后放到这个路径", code=3)
     return path
+
+
+def server_files(version) -> list[Path]:
+    """当前版本已缓存的 frida-server（不下载）。"""
+    root = engines.tools_dir() / "frida-server" / str(version)
+    if not root.is_dir():
+        return []
+    files = []
+    for path in sorted(root.glob(f"frida-server-{version}-android-*")):
+        if not path.is_file() or path.name.endswith((".part", ".xz", ".tmp")):
+            continue
+        abi = path.name.rsplit("-android-", 1)[-1]
+        if abi in _ELF_MACHINES and _elf_matches_abi(path, abi):
+            files.append(path)
+    return files
+
+
+_ELF_MACHINES = {"x86": (1, 3), "x86_64": (2, 62), "arm": (1, 40), "arm64": (2, 183)}
+
+
+def _elf_matches_abi(path: Path, abi: str) -> bool:
+    """校验 frida-server 是 ELF 且机器/位宽与设备 ABI 对应；不执行它。"""
+    size = path.stat().st_size if path.is_file() else 0
+    if size < 20:
+        return False
+    with open(path, "rb") as fh:
+        head = fh.read(20)
+    if head[:4] != b"\x7fELF" or head[5] not in (1, 2):
+        return False
+    endian = "<" if head[5] == 1 else ">"
+    elf_class = head[4]
+    machine = int.from_bytes(head[18:20], "little" if endian == "<" else "big")
+    want_class, want_machine = _ELF_MACHINES.get(abi, (0, 0))
+    return elf_class == want_class and machine == want_machine
+
+
+def ensure_server(version, abi) -> Path:
+    """按精确版本/ABI 取 server；缺失或损坏时从官方 release 下载并解压（纯函数，不碰设备）。"""
+    abi = _normalize_abi(abi)
+    target = engines.tools_dir() / "frida-server" / str(version) / f"frida-server-{version}-android-{abi}"
+    if target.is_file() and _elf_matches_abi(target, abi):
+        return target
+    # 固定到客户端版本，不能用 releases/latest；否则会拿到与客户端不一致的 server。
+    url = f"https://github.com/frida/frida/releases/download/{version}/frida-server-{version}-android-{abi}.xz"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    archive = target.with_name(target.name + ".xz")
+    if archive.exists():
+        archive.unlink()
+    try:
+        engines.download(url, archive, f"frida-server {version} {abi}")
+        tmp = target.with_name(target.name + ".tmp")
+        total = 0
+        limit = 512 * 1024 * 1024
+        with lzma.open(archive, "rb") as src, open(tmp, "wb") as dst:
+            while True:
+                chunk = src.read(1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise ReError(f"frida-server 解压超过 {limit} 字节上限", code=1)
+                dst.write(chunk)
+        if not _elf_matches_abi(tmp, abi):
+            raise ReError(f"下载的 frida-server {version}（{abi}）不是匹配的 ELF", code=1)
+        os.replace(tmp, target)
+    except ReError:
+        raise
+    except Exception as exc:
+        raise ReError(f"获取 frida-server {version}（{abi}）失败：{exc}",
+                      hint=f"检查网络/代理；或手工下载 {url}，xz 解压后放到 {target}",
+                      code=3) from exc
+    finally:
+        try:
+            archive.unlink()
+        except OSError:
+            pass
+        try:
+            target.with_name(target.name + ".tmp").unlink()
+        except OSError:
+            pass
+    return target
 def _abi(dev) -> str:
     abi = getattr(dev, "abi", "")
     return _normalize_abi(abi() if callable(abi) else abi)
 def deploy(dev) -> str:
     """root + push + chmod + 后台启动 + forward 27042，返回设备上的路径。"""
-    _, version = ensure_frida(); abi = _abi(dev); local = server_path(version, abi)
+    _, version = ensure_frida(); abi = _abi(dev)
+    if not str(getattr(dev, "serial", "")).startswith("emulator-") and os.environ.get("RE_ALLOW_DEVICE_DEPLOY") != "1":
+        raise ReError("拒绝对非模拟器设备自动部署 frida-server",
+                      hint="确认设备后设置 RE_ALLOW_DEVICE_DEPLOY=1 再重试；或手工推送/启动 server", code=1)
     name = getattr(dev, "name", "?")
     if not dev.booted():
         raise ReError(f"模拟器 {name} 没启动", hint=f"先 `re dev start {name}`，等 boot_completed=1", code=1)
+    local = ensure_server(version, abi)
     dev.root()
     dev.adb(["shell", "pkill -f frida-server"], check=False)  # 旧实例还在跑时 push 会 ETXTBSY
-    dev.adb(["push", str(local), REMOTE]); dev.adb(["shell", "chmod", "755", REMOTE])
+    push_timeout = max(60, int(local.stat().st_size / (1 << 20) * 3))
+    dev.adb(["push", str(local), REMOTE], timeout=push_timeout)
+    dev.adb(["shell", "chmod", "755", REMOTE])
     probe = dev.adb(["shell", REMOTE, "--version"], check=False)
     text = ((probe.stdout or "") + (probe.stderr or "")).strip()
     got = text.splitlines()[-1].strip() if text else ""

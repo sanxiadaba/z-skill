@@ -14,7 +14,8 @@
 
 静态分析覆盖有边界：`re xref` 0 命中、`re decompile-all` 失败清单、`re funcs`/`re strings` 的条数上限只反映本次引擎实际覆盖，不等于"没有引用 / 全部函数 / 全部字符串"；文本只给结论与计数，例外与全量进 `--json`。
 
-地址口径：`dis`/`xref`/`decompile` 的 `--at` 与输出是虚拟地址（ELF VA、PE ImageBase+RVA、裸 BIN 按 `--base` 装载）；
+地址口径：`dis`/`xref`/`decompile`/`funcs` 的 `--at` 与输出是虚拟地址（ELF VA、PE ImageBase+RVA、裸 BIN 按 `--base` 装载）；
+`--base` 只给裸 BIN/HEX/SREC；PE/ELF 自带装载地址，传 `--base` 会 `code=2` 拒绝，避免把文件偏移与 VA 混用。
 `strings` 输出与 `emu --at` 是文件内偏移；`patch --plan` 的 `offset` 是文件偏移、`va` 是虚拟地址。
 ELF 的 VA 与文件偏移可能差一个段偏移（先 `re elf` 看段表），不要直接把 VA 当 offset 写补丁。
 
@@ -96,6 +97,7 @@ re funcs 文件 [-l 40] [--arch arm] [--bits 16] [--deep] [--force] [--timeout 9
 - 裸 BIN 加 `--base` 也能自己推架构、取向量种子，不必手填 `--arch/--bits`。
 - PE/ELF：默认 `aa` 浅扫；`--deep` 才 `aaaa`。
 - 文件疑似加壳时直接拒绝，`--force` 才硬跑。
+- 输出包含 `地址` 与 `文件偏移`（`file_offset`）；PE/ELF 按 raw/PT_LOAD 映射，裸 BIN 按 `--base`，映射不到为 `-`。
 
 ## re dis
 
@@ -115,6 +117,7 @@ re xref 文件 --at 0x0800161c [--deep] [--force] [--timeout 90]
 ```
 
 谁引用了这个虚拟地址（与 `dis` 同口径）。
+文本/JSON 的引用行给 `from_file_offset`（以及可有 `to_file_offset`），顶层给 `at_file_offset`；`from`/`to` 仍是地址。
 
 ## re decompile
 
@@ -125,8 +128,9 @@ re decompile 文件 --at 0x08000114 [--sym 名字] [--base 0x08000000] [--timeou
 Ghidra headless 反编译一个函数。固件按向量表推处理器（Cortex-M → `ARM:LE:32:Cortex`）并用 BinaryLoader 按基址装载。
 输入会先摊到干净路径再交给 Ghidra——路径里有空格/括号/中文也能跑（`analyzeHeadless.bat` 过 cmd 解析时会碎）。
 第一次跑要导入+分析，慢；超时用 `--timeout` 调，超时会连孙进程一起杀掉。
-结果按 (文件 sha256, 地址) 缓存到 `data_dir()/cache/<sha256>/`；同一文件同一函数第二次直接命中，
-`--json.note` 会标 `cache:命中`。`--no-cache` 强制重算；sha256 是键，文件一改自然隔离。
+结果按 (文件 sha256, 地址/符号, 装载基址) 缓存到 `data_dir()/cache/<sha256>/`；同一文件同一函数第二次直接命中，
+`--json.note` 会标 `cache:命中`。`--no-cache` 强制重算；文件或 `--base` 一变自然隔离。
+输出给 `file_offset`：取 Ghidra 返回的函数 entry（不是可能落在函数内部的 `--at`），按当前输入/base 现算，不写入缓存。
 
 ## re decompile-all
 
@@ -135,6 +139,21 @@ re decompile-all 文件 -o all.c [--base ...] [--timeout 900]
 ```
 
 一次导入分析，把所有函数反编译到一个 `.c`。结果先写到临时目录再复制到 `-o`，路径不干净也不影响 Ghidra。
+同目录生成 `all.c.offsets.tsv`（`name / entry / file_offset`），CLI 文本给偏移文件路径，JSON 给 `offsets`。
+
+## re aot
+
+```
+re setup --blutter                 # 克隆固定 commit 的 blutter，并准备 Windows ICU/Capstone；首次 aot 还会构建 Dart VM
+re aot app.apk -o app_aot          # 需要 Android arm64 的 libapp.so + libflutter.so
+re aot lib/arm64-v8a -o app_aot --rebuild --no-analysis
+```
+
+调用 blutter 做 Flutter/Dart AOT 分析，产出 `asm/`、`objs.txt`、`pp.txt`、`blutter_frida.js`。
+`--dart-version` 用于没有 libflutter 的 `libapp.so`（此时输入不是 APK，需给对应 Dart 版本）。
+blutter 只支持 Android arm64；输入不支持、缺组件或产物不完整会报错并给下一步。
+blutter 的二进制/`bin`/`packages`/`dartsdk` 在工具目录或 `RE_BLUTTER_DIR`，不在仓库；首次按 Dart 版本构建需要 CMake、Ninja、
+MSVC（Windows 会自动捕获 `vcvars64.bat` 的环境），网络与磁盘都要留余量。构建慢时调大 `--timeout`。
 
 ## re emu
 
@@ -243,11 +262,12 @@ re proto 抓包.bin --varlen --frame 4 --len-offset 0 --len-size 2 --byteorder b
 
 ```
 re doctor
-re setup --rizin --ghidra     # 可以一次给多个；--all = java + rizin + ghidra
+re setup --rizin --ghidra     # 可以一次给多个；--all = java + rizin + ghidra + blutter
+re setup --blutter            # Flutter AOT（re aot）；固定 commit，不自动触发 Dart 构建
 ```
 
 引擎装到 `%LOCALAPPDATA%\dsh-re\engines`（可用 `DSH_RE_DATA` 改），可选工具装到 `...\tools`（upx / apktool / jadx），
-都不进仓库、不进 PATH。
+blutter 也装到 `...\tools`（或用 `RE_BLUTTER_DIR` 指定已有 checkout），都不进仓库、不进 PATH。
 `doctor` 会核对 JDK 版本与 Ghidra 要求（`application.java.min`），版本不够也计入"缺"。
 `re doctor --domain apk` 只查 APK 链：SDK/adb/emulator/API35 x86_64 镜像/AVD/accel/frida/mitmproxy/jadx/apktool/build-tools。
 `setup` 的下载支持断点续传与重试，慢网/断流会保留 `.part` 下次接着下。
@@ -348,8 +368,9 @@ AVD 生命周期。默认镜像 `system-images;android-35;google_apis;x86_64`；
 `re dev status <serial>`、`re dev install <serial> apk`、`re dev proxy <serial> HOST:PORT`、`re dev ca <serial> pem`。
 `get()` 不会自动选真机；`start`/`stop`/`snapshot` 只适用于 AVD；unauthorized/offline 设备会被拒绝并给提示。
 x86_64 主机不能跑 arm64 系统镜像；默认 x86_64 镜像带 NDK 转译（libndk_translation）时可运行 arm64 应用。
-`start` 在同一个 deadline 内轮询 adb 注册与 `boot_completed`，在轮询窗口内发现模拟器进程提前退出会带日志尾部报错；
-`adb wait-for-device` 阻塞期间退出仍可能等到该调用返回/超时后才报错（已知限制）。
+`start` 使用单个 deadline，按 adb 状态（`device` 才探测）轮询注册与 `boot_completed`，每次 adb 调用按剩余时间截断；
+不使用阻塞式 `adb wait-for-device`。模拟器进程提前退出会在下一次探测前发现并带日志尾部报错；
+offline/unauthorized 会作为最后状态写进错误。`root` 后也按状态轮询，不再用阻塞等待。
 
 ## re dyn
 
@@ -366,6 +387,9 @@ frida 插桩。脚本在 `src/pwre/frida_scripts/`：`ssl_unpinning.js`、`root_
 **版本约束**：host 与 frida-server 必须完全一致，当前 pin 在 **frida 16.7.19 / frida-tools 13.7.1**。
 frida 17 把 Java/ObjC bridge 拆成 npm 包，plain `.js` 里 `Java` 未定义，所以 `ensure_frida` 检测到 ≥17 直接拒绝（code=3），不会静默失效。
 server 放 `%LOCALAPPDATA%\dsh-re\tools\frida-server\<版本>\frida-server-<版本>-android-<abi>`；`deploy` 负责 root、push、chmod、后台启动、`forward 27042`。
+目标 ABI 的 server 缺失/损坏时，`deploy` 按 Python 客户端精确版本从官方 release 下载 `.xz`、解压并校验 ELF/ABI，
+再部署（不使用 releases/latest）；`doctor` 只显示缓存状态，不触发下载。只有模拟器自动部署；真机需显式设置
+`RE_ALLOW_DEVICE_DEPLOY=1` 并确认目标（避免误推/覆盖用户设备）。
 **ABI 与转译**：Frida server/agent 按设备/镜像 ABI 部署。x86_64 镜像可借 NDK 转译运行 arm64 应用，
 但其中的 arm64 原生库可能不会被宿主 ABI 的 Frida 模块枚举/原生 hook 看到；这种失败是环境限制，
 不是“目标不可插桩”。native/AOT 插桩优先 arm64 真机或 arm64 镜像；在转译环境先确认模块列表，

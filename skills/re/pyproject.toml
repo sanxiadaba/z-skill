@@ -15,6 +15,7 @@ dependencies = [
     "capstone>=5.0",
     "zstandard>=0.22",
     "pyserial>=3.5",
+    "requests>=2.31",
 ]
 
 [project.scripts]

@@ -259,7 +259,8 @@ re decompile-all app.exe -o all.c         # 一次导入拿全部函数（现成
 Select-String all.c -Pattern 'strcmp|license|check'
 re xref app.exe --at <命中函数入口>
 ```
-反复看同一文件多个函数 → 一律 `re decompile-all -o all.c` 一次再 grep；不做按 (sha256,addr) 的结果缓存。
+反复看同一文件多个函数 → 一律 `re decompile-all -o all.c` 一次再 grep；单函数 `re decompile` 才按
+(sha256, 地址/符号, 装载基址) 缓存，换 base 不会复用旧结果。
 
 ## 18. 批量分析并留痕（批量 + --case）
 
@@ -291,9 +292,11 @@ re elf apk_raw\lib\arm64-v8a\libapp.so        # 先看 PT_LOAD 的 vaddr/offset
 re strings apk_raw\lib\arm64-v8a\libapp.so -c 'package:' -l 50
 ```
 
-- AOT 反解常用第三方 `blutter`；它不在 `re` 运行时依赖里，需单独获取/构建。Windows 上常见构建坑
-  包括 CMake/ninja/ICU/LLVM/编译器链和 Python 环境；先确认工具可用，必要时换 WSL/Linux 或预编译版本。
-  没有反解器时至少用 `re strings` / `re dis` 找分支，不要把“blutter 跑不起来”写成“无法分析”。
+- AOT 反解用 `re setup --blutter` 获取并初始化 blutter，再 `re aot <apk|lib目录> -o <目录>`；产物是
+  `asm/`、`objs.txt`、`pp.txt`、`blutter_frida.js`。blutter 仅支持 Android arm64；Windows 首次按 Dart 版本构建
+  需要 CMake/Ninja/MSVC 和网络，`re aot` 会自动捕获 `vcvars64.bat` 环境，构建慢时调大 `--timeout`。
+  blutter 不在仓库里（二进制/包/临时 Dart SDK 都在工具目录或 `RE_BLUTTER_DIR`），用内置 `re strings` / `re dis`
+  做交叉验证；不要把“未安装/未构建”留成结论，按 setup 错误修环境后再跑。
 - Dart AOT 的业务逻辑在 `libapp.so`，Java/Kotlin 多数只做壳、权限和桥接；先用字符串里的
   `package:...` 路径、类名和用户提示反查函数，再用 AOT 反解器或 `re dis` 看分支。
 - 从用户可见的提示 / 按钮 / 弹窗反查放行分支，不要从自己猜的 getter 往里推。
@@ -301,8 +304,8 @@ re strings apk_raw\lib\arm64-v8a\libapp.so -c 'package:' -l 50
   只改判定或返回值；改完必须实际触发一次异步流程。
 - AOT 的 true / false / 空列表 / 空组件是运行时对象。优先复用函数已有的返回桩或空值路径；
   新建返回桩前用 `re dis` 验证寄存器和栈，未知常量不要猜。
-- AOT 分析器常报文件偏移，`re dis` 报地址并附带 `file_offset`；补丁计划二选一但要写清口径，
-  不要把一个工具的偏移直接写进另一个工具的 VA。
+- AOT 分析器常报文件偏移；`re dis`/`re xref`/`re decompile`/`re funcs` 同时报地址与 `file_offset`，
+  `re decompile-all` 的偏移在 `all.c.offsets.tsv`。补丁计划二选一但要写清口径，不要把偏移直接写进 VA。
 - 验证以用户实际入口为准（打开目标内容、触发目标动作、重启后再试），不能只看某个页面截图。
 - 在 x86_64 镜像上运行 arm64 应用时，Frida 可能看不到 arm64 原生库；先确认设备 ABI，native/AOT
   插桩优先 arm64 环境（见 `commands.md` 的 `re dyn` ABI 说明），不要据一次失败判定不可 hook。
