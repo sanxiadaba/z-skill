@@ -3,6 +3,7 @@
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {parseArgs, resolveProject, readJson} from './_util.mjs';
+import {verifyAudioStamp, verifyRenderStamp, writeStamp} from './_guard.mjs';
 
 const a = parseArgs();
 const project = resolveProject(a);
@@ -11,6 +12,16 @@ const video = path.resolve(project, a.video);
 const audio = path.resolve(project, a.audio);
 const out = path.resolve(project, a.out);
 const mode = a.mode || 'final';
+if (mode === 'final') {
+  const videoRel = path.relative(project, video).split(path.sep).join('/');
+  const audioRel = path.relative(project, audio).split(path.sep).join('/');
+  const stale = [...verifyRenderStamp(project, videoRel), ...verifyAudioStamp(project, audioRel)];
+  if (stale.length) {
+    for (const msg of stale) console.error(`mux: ${msg}`);
+    console.error('mux: refusing to mux stale media into the final');
+    process.exit(1);
+  }
+}
 const ff = spawnSync('ffmpeg', ['-y', '-v', 'error', '-i', video, '-i', audio, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-movflags', '+faststart', out], {stdio: 'inherit'});
 if (ff.status !== 0) process.exit(ff.status ?? 1);
 const pr = spawnSync('ffprobe', ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', out], {encoding: 'utf8'});
@@ -41,5 +52,13 @@ if (mode === 'final') {
 if (problems.length) {
   console.error('mux spec FAILED: ' + problems.join('; '));
   process.exit(1);
+}
+if (mode === 'final') {
+  const rel = path.relative(project, out).split(path.sep).join('/');
+  if (rel.startsWith('..')) console.warn('mux: output is outside the project; no build stamp written');
+  else {
+    writeStamp(project, rel);
+    console.log(`stamp: out/build-stamp.json (${rel})`);
+  }
 }
 console.log(`mux OK: ${path.relative(project, out)} (${v.width}x${v.height}, ${dur.toFixed(2)}s, ${v.pix_fmt}, ${v.color_space}/${v.color_range}, audio ${au.codec_name} ${au.sample_rate}Hz ${au.channels}ch)`);

@@ -21,12 +21,14 @@ export const e = (id: string): number => line(id).end;
 
 const norm = (s: string) => s.replace(/[^0-9A-Za-z\u4e00-\u9fff]/g, '');
 
-/** Frame where `word` starts being spoken in line `id`; matches an exact spoken token first, then a phrase across tokens. */
+/**
+ * Frame where `word` starts being spoken in line `id`.
+ * Match one normalized stream of all tokens, then pick occurrences in spoken
+ * order. Do not prefer exact tokens: TTS may split a word across tokens.
+ */
 export const wt = (id: string, word: string, nth = 0): number => {
   const l = line(id);
   const words = l.words ?? [];
-  const exact = words.filter((w) => w.text === word).map((w) => l.start + w.f);
-  if (exact[nth] !== undefined) return exact[nth];
   const target = norm(word);
   const toks = words.map((w) => norm(w.text));
   const starts: number[] = [];
@@ -41,13 +43,28 @@ export const wt = (id: string, word: string, nth = 0): number => {
   for (;;) {
     const i = target ? joined.indexOf(target, from) : -1;
     if (i < 0) break;
-    let wi = 0;
-    for (let j = 0; j < starts.length; j++) if (starts[j] <= i) wi = j;
-    res.push(l.start + words[wi].f);
+    // Pick the non-empty token whose normalized range contains i.
+    const wi = toks.findIndex((t, j) => t.length > 0 && starts[j] <= i && i < starts[j] + t.length);
+    if (wi < 0) {
+      from = i + Math.max(1, target.length);
+      continue;
+    }
+    const off = i - starts[wi];
+    const tlen = toks[wi].length;
+    let frame = l.start + words[wi].f;
+    if (off > 0 && words[wi].d) frame += Math.floor((words[wi].d * off) / tlen);
+    res.push(frame);
     from = i + Math.max(1, target.length);
   }
   if (res[nth] !== undefined) return res[nth];
   throw new Error(`word "${word}" (#${nth}) is not spoken in ${id}; available: ${words.map((w) => w.text).join(' | ')}`);
+};
+
+/** Start frame of the n-th subtitle cue (0-based) of line `id`. */
+export const sub = (id: string, n: number): number => {
+  const subs = line(id).subs ?? [];
+  if (!subs[n]) throw new Error(`subtitle cue ${n} not found in ${id}`);
+  return subs[n].start;
 };
 
 /** Start frame of the i-th spoken word of a line. */

@@ -43,6 +43,9 @@ def main():
     pj = json.loads((root / "project.json").read_text(encoding="utf-8"))
     fps = int(pj.get("fps", 30))
     tail = float(pj.get("tailSeconds", 3.5))
+    refs = float(pj.get("referencesSeconds", 0))
+    if refs < 0:
+        raise SystemExit("timeline: project.json referencesSeconds must be non-negative")
     narr = json.loads((root / "src/data/narration.json").read_text(encoding="utf-8"))
     vo = json.loads((root / "src/data/vo.json").read_text(encoding="utf-8"))
     t = 0.0
@@ -68,10 +71,20 @@ def main():
             }
         )
         t += dur
-    total = round((t + tail) * fps)
-    out = {"fps": fps, "totalFrames": total, "lines": lines}
+    refs_frames = round(refs * fps)
+    total = round((t + tail + refs) * fps)
+    out = {
+        "fps": fps,
+        "totalFrames": total,
+        "referencesSeconds": refs,
+        "referencesFrames": refs_frames,
+        "lines": lines,
+    }
     (root / "src/data/timeline.json").write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"timeline: {len(lines)} lines, {total} frames = {total / fps:.2f}s")
+    print(
+        f"timeline: {len(lines)} lines, {total} frames = {total / fps:.2f}s "
+        f"(tail {tail}s + references {refs}s)"
+    )
 
 
 if __name__ == "__main__":

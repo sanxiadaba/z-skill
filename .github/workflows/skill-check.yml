@@ -6,6 +6,8 @@ on:
       - 'rules/**'
       - 'skills/**'
       - 'scripts/**'
+      - 'dsh/**'
+      - 'evolution/**'
       - 'install.ps1'
       - 'uninstall.ps1'
       - 'README.md'
@@ -17,6 +19,8 @@ on:
       - 'rules/**'
       - 'skills/**'
       - 'scripts/**'
+      - 'dsh/**'
+      - 'evolution/**'
       - 'install.ps1'
       - 'uninstall.ps1'
       - 'README.md'
@@ -35,3 +39,31 @@ jobs:
       - name: Repository doctor
         shell: pwsh
         run: ./scripts/doctor.ps1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Work facts tests
+        shell: pwsh
+        run: node .\skills\work\tests\facts.test.mjs
+      - name: Work contract tests
+        shell: pwsh
+        run: node .\skills\work\tests\contract.test.mjs
+      - name: Work injection tests
+        shell: pwsh
+        run: node .\dsh\work-always-on\test\index.test.mjs
+      - name: Gate tests
+        shell: pwsh
+        run: node .\dsh\work-always-on\test\gate.test.mjs
+      - name: Video-director static regression
+        shell: pwsh
+        run: |
+          $failed = $false
+          Get-ChildItem .\skills\video-director\scripts -Filter *.mjs | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
+          }
+          Get-ChildItem .\skills\video-director\scripts -Filter *.py | ForEach-Object {
+            python -m py_compile $_.FullName
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
+          }
+          if ($failed) { exit 1 }

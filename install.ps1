@@ -195,6 +195,23 @@ function Check-Installed {
     foreach ($name in @('README.md', 'skills.md', 'browser.md')) {
         if (-not (Test-Path -LiteralPath (Join-Path $machineDir $name))) { $warnings += "local machine fact missing: $(Join-Path $machineDir $name)" }
     }
+    $profilePackage = Join-Path $dshHome 'profiles\desktop\package.json'
+    if (-not (Test-Path -LiteralPath $profilePackage)) {
+        $warnings += "desktop profile package not found, so the work-always-on activation plugin could not be verified; install it through DSH plugin management after this script."
+    }
+    else {
+        try {
+            $profile = Get-Content -LiteralPath $profilePackage -Raw -Encoding UTF8 | ConvertFrom-Json
+            $deps = @($profile.dependencies.PSObject.Properties.Name)
+            $bundles = @($profile.dsh.profile.bundles)
+            if (($deps -notcontains '@local/zskill-work-always-on') -or ($bundles -notcontains '@local/zskill-work-always-on')) {
+                $warnings += "work-always-on activation plugin is not installed/enabled in the desktop profile; install dsh\work-always-on through DSH plugin management for automatic work injection."
+            }
+        }
+        catch {
+            $warnings += "desktop profile package could not be read: $($_.Exception.Message)"
+        }
+    }
     if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'skills\desktop\desk.exe'))) {
         $warnings += "desktop binary not built: run build.cmd in skills\desktop or download the desktop-v* release asset (desk.exe)"
     }
@@ -227,6 +244,7 @@ try {
     Set-EdgeAppLink
     Write-Host ''
     Write-Host 'Install complete. Open a NEW DSH session to pick up the skills and the root AGENTS file.'
+    Write-Host 'Automatic work injection additionally requires the DSH activation plugin: install/enable dsh\work-always-on through DSH plugin management.'
     Write-Host 'Machine facts live in ~/.dsh/machine/ (not in this public repository).'
     Write-Host ''
     Check-Installed

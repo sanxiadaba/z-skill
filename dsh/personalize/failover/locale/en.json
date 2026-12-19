@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "OpenDesign failover",
+    "description": "Automatically switches to a backup OpenDesign API key when the active account runs out of quota and retries the request in the same turn."
+  }
+}

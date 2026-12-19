@@ -50,6 +50,7 @@ try {
     Remove-ManagedLink $browserApp $browserAppSrc "browser app link"
     Write-Host 'Uninstall complete. Local machine facts under ~/.dsh/machine and backups are preserved.'
     Write-Host 'If you had an old AGENTS.md, find its backup under ~/.dsh/backups/.'
+    Write-Host 'The work-always-on activation plugin lives in the DSH desktop profile and is NOT removed by this script. Disable/uninstall it from DSH plugin management if you also want to remove automatic work injection.'
     exit 0
 }
 catch {

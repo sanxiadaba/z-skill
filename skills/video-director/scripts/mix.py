@@ -60,11 +60,14 @@ def norm(s):
 
 
 def word_frames(line, word):
-    """Frames where `word` is spoken: exact token first, then a phrase across word tokens."""
+    """Frames where `word` is spoken, in spoken order.
+
+    Use one normalized stream over every token. Preferring an exact token first
+    would reorder occurrences when TTS splits a word across tokens (e.g. a
+    two-character word spoken as "对数" + "组"). The template cues.ts and
+    check.mjs use the same rule.
+    """
     words = line.get("words") or []
-    exact = [line["start"] + w["f"] for w in words if w["text"] == word]
-    if exact:
-        return exact
     target = norm(word)
     if not target:
         return []
@@ -79,11 +82,16 @@ def word_frames(line, word):
         i = joined.find(target, frm)
         if i < 0:
             break
-        wi = 0
-        for j, s in enumerate(starts):
-            if s <= i:
-                wi = j
-        res.append(line["start"] + words[wi]["f"])
+        wi = next((j for j, t in enumerate(toks) if t and starts[j] <= i < starts[j] + len(t)), -1)
+        if wi < 0:
+            frm = i + max(1, len(target))
+            continue
+        off = i - starts[wi]
+        tlen = len(toks[wi])
+        frame = line["start"] + words[wi]["f"]
+        if off > 0 and words[wi].get("d"):
+            frame += (int(words[wi]["d"]) * off) // tlen
+        res.append(frame)
         frm = i + max(1, len(target))
     return res
 

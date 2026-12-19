@@ -1,0 +1,30 @@
+{
+  "name": "@local/zskill-work-always-on",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "One DSH bundle, two rows: work skill injection with live-agent adoption, and zskill-gate task write gate.",
+  "license": "MIT",
+  "exports": {
+    ".": "./index.js",
+    "./gate": "./gate.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "gate.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

@@ -19,9 +19,32 @@ $required = @(
     'install.ps1',
     'uninstall.ps1',
     'scripts\doctor.ps1',
+    'scripts\dsh-doctor.ps1',
     'scripts\zskill-common.ps1',
+    'skills\work\SKILL.md',
+    'skills\work\references\design.md',
+    'skills\work\references\audit.md',
+    'skills\work\references\evolution.md',
+    'skills\work\references\dsh.md',
+    'skills\work\references\facts.md',
+    'skills\work\scripts\facts.mjs',
+    'skills\work\tests\facts.test.mjs',
+    'skills\work\tests\contract.test.mjs',
     'skills\work\templates\state.md',
-    'skills\work\templates\project-AGENTS.md'
+    'skills\work\templates\project-AGENTS.md',
+    'dsh\work-always-on\package.json',
+    'dsh\work-always-on\index.js',
+    'dsh\work-always-on\gate.js',
+    'dsh\work-always-on\cordis.patch.yml',
+    'dsh\work-always-on\README.md',
+    'dsh\work-always-on\test\gate.test.mjs',
+    'dsh\work-always-on\test\index.test.mjs',
+    'dsh\personalize\package.json',
+    'dsh\personalize\failover.js',
+    'dsh\personalize\cordis.patch.yml',
+    'dsh\personalize\README.md',
+    'evolution\LEDGER.md',
+    'evolution\events\E-2026-12-19-01.md'
 )
 foreach ($rel in $required) {
     $p = Join-Path $RepoRoot $rel
@@ -63,6 +86,67 @@ foreach ($dir in $skillDirs) {
     }
 }
 
+# work 是唯一常驻内核：体积是硬预算，六节与按需参考是结构契约。
+$workKernel = Join-Path $RepoRoot 'skills\work\SKILL.md'
+if (Test-Path -LiteralPath $workKernel) {
+    $workBytes = (Get-Item -LiteralPath $workKernel).Length
+    if ($workBytes -gt 10000) { Add-Error "skills/work/SKILL.md is $workBytes bytes, over the hard 10,000-byte work kernel budget" }
+    $workText = Get-Content -LiteralPath $workKernel -Raw -Encoding UTF8
+    $workSections = [regex]::Matches($workText, '(?m)^## [1-6]\. ')
+    if ($workSections.Count -ne 6) { Add-Error "skills/work/SKILL.md must have six numbered kernel sections (found $($workSections.Count))" }
+    foreach ($reference in @('design.md', 'audit.md', 'evolution.md', 'dsh.md', 'facts.md')) {
+        if ($workText -notmatch [regex]::Escape($reference)) { Add-Error "skills/work/SKILL.md does not route to references/$reference" }
+    }
+}
+
+$manifestChecks = @(
+    @{ Path = 'dsh\work-always-on\package.json'; Name = '@local/zskill-work-always-on'; Exports = @('index.js', 'gate.js') },
+    @{ Path = 'dsh\personalize\package.json'; Name = '@local/zskill-personalize'; Exports = @('failover.js') }
+)
+foreach ($check in $manifestChecks) {
+    $manifestPath = Join-Path $RepoRoot $check.Path
+    if (-not (Test-Path -LiteralPath $manifestPath)) { continue }
+    try {
+        $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($manifest.name -ne $check.Name) { Add-Error "unexpected package name in $($check.Path): $($manifest.name) (expected $($check.Name))" }
+        if (-not $manifest.engines -or -not $manifest.engines.dsh) { Add-Error "missing engines.dsh in $($check.Path)" }
+        if (-not $manifest.dsh -or -not $manifest.dsh.bundle -or -not $manifest.dsh.bundle.patch) { Add-Error "missing dsh.bundle.patch in $($check.Path)" }
+        foreach ($exportFile in $check.Exports) {
+            $target = Join-Path (Split-Path -Parent $manifestPath) $exportFile
+            if (-not (Test-Path -LiteralPath $target)) { Add-Error "manifest export/file missing: $($check.Path) -> $exportFile" }
+        }
+    }
+    catch { Add-Error "cannot parse manifest $($check.Path): $($_.Exception.Message)" }
+}
+
+$pluginPatch = Join-Path $RepoRoot 'dsh\work-always-on\cordis.patch.yml'
+if (Test-Path -LiteralPath $pluginPatch) {
+    $patchText = Get-Content -LiteralPath $pluginPatch -Raw -Encoding UTF8
+    if ($patchText -notmatch 'id:\s*work-always-on' -or $patchText -notmatch 'id:\s*zskill-gate') {
+        Add-Error 'dsh/work-always-on/cordis.patch.yml must insert both work-always-on and zskill-gate rows'
+    }
+}
+
+# 旧实现/旧说法的回归保护：这些说法与现行两层架构冲突。
+$obsoleteClaims = @(
+    'tool-guards.jsonl',
+    'activation=unknown',
+    'allow/inherit/block',
+    '不自动复盘并改写规则',
+    '必须是四词之一',
+    '只允许一个最小 Host 激活插件',
+    '不做跨机'
+)
+$claimFiles = @('README.md', 'COMPARISON.md', 'skills\work\SKILL.md', 'skills\work\templates\state.md', 'dsh\work-always-on\README.md', 'dsh\work-always-on\locale\en.json', 'dsh\work-always-on\locale\zh.json')
+foreach ($rel in $claimFiles) {
+    $file = Join-Path $RepoRoot $rel
+    if (-not (Test-Path -LiteralPath $file)) { continue }
+    $text = Get-Content -LiteralPath $file -Raw -Encoding UTF8
+    foreach ($claim in $obsoleteClaims) {
+        if ($text.Contains($claim)) { Add-Error "obsolete behavior claim '$claim' remains in $rel" }
+    }
+}
+
 # Public-repo hygiene: no private host facts in text files.
 # Generic patterns live here; machine-specific tokens may be added in the
 # local (never committed) file ~/.dsh/machine/private-patterns.txt, one regex per line.
@@ -88,7 +172,7 @@ $textExt = @('.md','.ps1','.psm1','.yml','.yaml','.json','.py','.js','.mjs','.cj
 $files = Get-ChildItem -LiteralPath $RepoRoot -Recurse -File -Force -ErrorAction SilentlyContinue
 foreach ($file in $files) {
     $rel = $file.FullName.Substring($RepoRoot.Length + 1)
-    if ($rel -match '(^|\\)(\.git|\.venv|node_modules|target|__pycache__|\.pytest_cache)(\\|$)') { continue }
+    if ($rel -match '(^|\\)(\.git|\.dsh|\.venv|node_modules|target|__pycache__|\.pytest_cache)(\\|$)') { continue }
     if ($file.Extension.ToLowerInvariant() -notin $textExt -and $file.Name -notin @('.gitignore', '.gitattributes')) { continue }
     $content = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
     if (-not $content) { continue }

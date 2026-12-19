@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Work 常驻注入",
+    "description": "一个 bundle 两行。work-always-on 把已安装的 work 技能原文注入新主 agent 的 system prompt（zskill:work section），重载时 adopt 存活主 agent，子代理跳过。zskill-gate 是独立的 tools-only 写门：依据目标项目 .dsh/gate.json 与 root-session binding，只读/协调工具白名单，其余工具需有效门，决策记在 ~/.dsh/zskill/logs。门是义务提醒而非安全边界，插件缺席时无门。停用/卸载按模块移除 live section 或写门。"
+  }
+}
