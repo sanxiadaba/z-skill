@@ -157,12 +157,12 @@ if (-not (Test-Path $desk)) { $desk = (Get-Command desk.exe).Source }
 
 ```json
 {"ok":true,"command":"windows","data":{"count":2,"windows":[
- {"id":"w-20238","hwnd":131640,"title":"新标签页 - Microsoft Edge","class":"Chrome_WidgetWin_1",
-  "visible":true,"minimized":false,"hung":false,"pid":3144,"tid":6692,"exe":"msedge.exe",
-  "owner_hwnd":0,"exstyle":256,"rect":{"x":0,"y":0,"w":1920,"h":1040},
+ {"id":"w-20238","hwnd":12345,"title":"示例窗口","class":"Chrome_WidgetWin_1",
+  "visible":true,"minimized":false,"hung":false,"pid":1000,"tid":6692,"exe":"msedge.exe",
+  "owner_hwnd":0,"exstyle":256,"rect":{"x":0,"y":0,"w":1920,"h":1080},
   "topmost":false,"ghost":false,"focused":true,"dpi":96,"elevated":true,"integrity":"high (0x3000)"},
- {"id":"w-1004e","hwnd":65614,"title":"DWM Notification Window","class":"Dwm",
-  "visible":false,"minimized":true,"hung":false,"pid":1716,"tid":1720,"exe":"dwm.exe",
+ {"id":"w-1004e","hwnd":12345,"title":"DWM Notification Window","class":"Dwm",
+  "visible":false,"minimized":true,"hung":false,"pid":1000,"tid":1720,"exe":"dwm.exe",
   "owner_hwnd":0,"exstyle":0,"rect":{"x":-32000,"y":-32000,"w":160,"h":28},
   "topmost":false,"ghost":true,"focused":false,"dpi":96,"elevated":false,"integrity":"system (0x4000)"}]}}
 ```
@@ -187,12 +187,12 @@ if (-not (Test-Path $desk)) { $desk = (Get-Command desk.exe).Source }
 ```json
 {"ok":true,"command":"watch","data":{"seconds":3.0,"interval_ms":200,"samples":15,
  "events":[
-  {"t_ms":961,"kind":"add","hwnd":19793818,"title":"desk selftest","class":"DeskSelftestWindow","pid":2336},
-  {"t_ms":2250,"kind":"remove","hwnd":19793818,"title":"desk selftest","class":"DeskSelftestWindow","pid":2336}
+  {"t_ms":961,"kind":"add","hwnd":12345,"title":"desk selftest","class":"DeskSelftestWindow","pid":1000},
+  {"t_ms":2250,"kind":"remove","hwnd":12345,"title":"desk selftest","class":"DeskSelftestWindow","pid":1000}
  ],
- "final":[{"id":"w-20238","hwnd":131640,"title":"新标签页 - Microsoft Edge","class":"Chrome_WidgetWin_1",
-  "visible":true,"minimized":false,"hung":false,"pid":3144,"tid":6692,"exe":"msedge.exe",
-  "owner_hwnd":0,"exstyle":256,"rect":{"x":0,"y":0,"w":1920,"h":1040},
+ "final":[{"id":"w-20238","hwnd":12345,"title":"示例窗口","class":"Chrome_WidgetWin_1",
+  "visible":true,"minimized":false,"hung":false,"pid":1000,"tid":6692,"exe":"msedge.exe",
+  "owner_hwnd":0,"exstyle":256,"rect":{"x":0,"y":0,"w":1920,"h":1080},
   "topmost":false,"ghost":false,"focused":false,"dpi":96,"elevated":true,"integrity":"high (0x3000)"}]}}
 ```
 
@@ -201,7 +201,7 @@ if (-not (Test-Path $desk)) { $desk = (Get-Command desk.exe).Source }
 按进程汇总窗口健康：
 
 ```powershell
-& $desk state --pid 3144                        # 一个进程
+& $desk state --pid 1000                        # 一个进程
 & $desk state --window w-20238                  # 由窗口反查进程，并附该窗口详情
 & $desk state                                   # 所有拥有顶层窗口的进程
 ```
@@ -223,13 +223,13 @@ hung,ghost,owner,foreground}`。
 
 ```json
 {"ok":true,"command":"state","data":{"count":1,"processes":[
- {"pid":3144,"exe":"msedge.exe","responding":true,"responding_hwnd":131640,"threads":50,
+ {"pid":1000,"exe":"msedge.exe","responding":true,"responding_hwnd":12345,"threads":50,
   "windows_total":1,"visible":1,"hidden":0,"hung":0,
-  "windows":[{"id":"w-20238","hwnd":131640,"title":"新标签页 - Microsoft Edge",
+  "windows":[{"id":"w-20238","hwnd":12345,"title":"示例窗口",
    "class":"Chrome_WidgetWin_1","visible":true,"minimized":false,"hung":false,
    "ghost":false,"owner":0,"foreground":true}]}],
- "window":{"id":"w-20238","hwnd":131640,"pid":3144,"tid":6692,"exe":"msedge.exe",
-  "title":"新标签页 - Microsoft Edge","class":"Chrome_WidgetWin_1","visible":true,
+ "window":{"id":"w-20238","hwnd":12345,"pid":1000,"tid":6692,"exe":"msedge.exe",
+  "title":"示例窗口","class":"Chrome_WidgetWin_1","visible":true,
   "minimized":false,"hung":false,"ghost":false,"owner":0,"foreground":true}}}
 ```
 

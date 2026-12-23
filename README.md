@@ -3,7 +3,7 @@
 面向 DSH 的通用工作入口与按需工具技能：**一个仓库、一个常驻入口**。`work` 是唯一常驻领导者内核，其他技能/参考按需加载；写交付物/配置/安装由 task gate 守卫。
 
 ## 它是什么
-- 常驻入口只有一个：`work`（`skills/work/SKILL.md`），定义角色/决策权、模式路由、对齐与许可、计划/门/独立审、执行/验证/交付、自进化触发六节内核。
+- 常驻入口只有一个：`work`（`skills/work/SKILL.md`），定义角色/决策权许可、模式路由、计划门独立审、执行验证交付、自进化触发五节内核。
 - 其余技能与参考按需加载，不进常驻文本；工作规则见 [skills/work/SKILL.md](skills/work/SKILL.md)。
 - 本机 DSH 版本以当场 runtime（`cordis_inspect` Host `Runtime.getVersion`）为准，不固化版本快照；升级前读安装内 upgrade-guide 并做隔离/加载回归。
 
@@ -43,6 +43,9 @@ node .\skills\video-director\tests\tools.test.mjs
 node .\skills\video-director\tests\citations.test.mjs
 node .\skills\video-director\tests\publish.test.mjs
 node .\skills\video-director\tests\proxy.test.mjs
+node .\skills\video-director\tests\ffmpeg.test.mjs
+node .\skills\video-director\tests\ffmpeg-guard.test.mjs
+python -m unittest tests.test_tts   # 在 skills\video-director 下
 node .\dsh\work-always-on\test\gate.test.mjs
 node .\dsh\work-always-on\test\index.test.mjs
 node .\dsh\personalize\test\failover.test.mjs

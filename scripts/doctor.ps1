@@ -24,7 +24,7 @@ $required = @(
     'scripts\zskill-common.ps1',
 
     # work：内核 + 全部参考 + 核心脚本/测试 + 通用模板
-    # （state.md / project-AGENTS.md 由 P2 删除，不硬锁）
+    # （state.md / project-AGENTS.md 为保留的通用模板，不进硬锁 required 列表；state.md 仅在旧说法回归保护检查中）
     'skills\work\SKILL.md',
     'skills\work\references\design.md',
     'skills\work\references\audit.md',

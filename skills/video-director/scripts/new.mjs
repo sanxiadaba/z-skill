@@ -76,7 +76,7 @@ if (!a['no-install']) {
   run('npm', ['install'], target, {env: boundedNetworkEnv(proxy.env)});
 }
 console.log(`\nproject ready: ${target}`);
-console.log('next (recommended: make full use of video-shotcraft; see references/shotcraft.md):');
+console.log('next (recommended: make full use of video-shotcraft; see references/toolbox.md):');
 console.log('  1) node <SKILL>/scripts/shotcraft.mjs ensure');
 console.log('  2) read video-shotcraft SKILL.md + references/{pipeline,aesthetic-rules,final-review,sound-design}.md;');
 console.log('     scan cards with shotcraft.mjs search <keyword>; read chosen card (+ demo TSX if present) before implementing');
