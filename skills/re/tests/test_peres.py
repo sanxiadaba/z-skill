@@ -1,6 +1,6 @@
 """PE 资源枚举/提取的回归测试。
 
-夹具不是拍的：真实目标 RealTest.exe 的 .rsrc 占文件 99.6%，真正的 32 MB
+夹具不是拍的：真实目标的 .rsrc 占文件 99.6%，真正的 32 MB
 LabVIEW 载荷藏在 RT_RCDATA #2 里。这里用真实 RCDATA 的前 4 KB 当载荷，
 再用 make_fixture.build_pe 在运行时拼一个资源布局相同的最小 PE。
 """

@@ -19,6 +19,7 @@
 - 不手写 profile 的 `package.json`/`cordis.patch.yml`；不在 profile 跑 pnpm；不改 DSH 安装包。`configEditor` 没有 undo，也不能删 profile 的 override/bundle 行；本轮不做 `config.set` 或大配置写入工具。写权限和分析权限分开。
 - 有效值 = bundle 基线 + profile 覆盖层。profile 里已有的 override（如 UI、模型/上下文）是用户层：不删、不静默改，不宣称仓库是唯一来源；先备份并记录有效值/来源/差异，再在授权下用原生路径改。profile 若已丢失/被清空，旧有效值/旧 pins/旧哈希已不可验证，只能按当前实际重建并记录缺失，不能沿用旧证据。
 - 改任何交付物/配置/安装前，先备份现状（文件、哈希、link 目标、有效配置），再门/隔离验证/受控生效；回滚用备份和原生服务，不用 junction 或手改 profile。
+- `.dsh` 与 `.dsh/gate.json` 是可选过程记录：缺失/已清理表示无活动任务，不是错误；不要先 glob/read 不存在的 `.dsh` 或 gate。active-gate-only：无 active 门（缺失或 draft/done/inactive）不拦普通工具；需要门流程的任务仍先建门。有 active 门时按门校验；坏 binding、活动但无效或不可读/未知状态 gate 仍 fail closed，不会因 cwd/`workdir` 跳过校验；无门 shell 可写任意路径是用户确认取舍。门内细节见 `dsh/work-always-on/README.md`。
 
 ## 读与诊断
 - 只读可用：`cordis_inspect`（provider/method/schema；`Config.listConfigs` 是 schema/目录，不等于有效值）、`plugin_manager list_*`、`--dump-config`、profile 文件、日志、仓库静态 `scripts/doctor.ps1`、外部 live `scripts/dsh-doctor.ps1`（runtime/profile/gate 哈希/存活 build-pid/注入哈希/当前 session 选择；缺项返回 FAIL）。`configEditor.configuration()` 可读有效值与来源；密钥只记引用名/存在，不返回值。

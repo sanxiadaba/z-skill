@@ -12,10 +12,10 @@ from pwre.errors import ReError
 
 ROWS = [
     {"hwnd": 0x1234, "title": "主界面", "class": "LVDChild", "visible": True,
-     "minimized": False, "pid": 42, "exe": "RealTest.exe", "hung": False,
+     "minimized": False, "pid": 42, "exe": "sample.exe", "hung": False,
      "rect": {"x": 10, "y": 20, "width": 800, "height": 600}},
     {"hwnd": 0x5678, "title": "注册", "class": "LVDChild", "visible": False,
-     "minimized": False, "pid": 42, "exe": "RealTest.exe", "hung": True,
+     "minimized": False, "pid": 42, "exe": "sample.exe", "hung": True,
      "rect": {"x": 0, "y": 0, "width": 300, "height": 200}},
 ]
 
@@ -68,7 +68,7 @@ class WinStateTests(unittest.TestCase):
 class WinStateSchemaTests(unittest.TestCase):
     def test_new_processes_schema(self):
         data = {"count": 1, "window": None, "processes": [
-            {"pid": 42, "exe": "RealTest.exe", "responding": False, "threads": 69,
+             {"pid": 42, "exe": "sample.exe", "responding": False, "threads": 69,
              "windows_total": 5, "hidden": 3, "hung": 1},
         ]}
         with mock.patch.object(deskproc, "state", return_value=data):
@@ -82,7 +82,7 @@ class WinStateSchemaTests(unittest.TestCase):
 
     def test_window_view(self):
         data = {"window": {"title": "主界面", "class": "LVDChild", "pid": 42,
-                            "exe": "RealTest.exe", "hung": True, "ghost": True,
+                             "exe": "sample.exe", "hung": True, "ghost": True,
                             "foreground": False}, "processes": []}
         with mock.patch.object(deskproc, "state", return_value=data):
             buf = io.StringIO()

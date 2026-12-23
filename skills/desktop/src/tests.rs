@@ -67,9 +67,6 @@ fn admin_gate_comes_from_the_command_table() {
 fn every_command_is_in_the_help_text() {
     let help = crate::cli::HELP_MAIN;
     for spec in crate::commands::COMMANDS {
-        if spec.name == "focus" {
-            continue; // 已禁用，帮助里不再列
-        }
         assert!(
             help.contains(spec.name),
             "命令 {} 没写进 help（会让人不知道它存在）",
@@ -184,16 +181,6 @@ fn every_role_token_is_a_selector() {
 }
 
 #[test]
-fn removed_features_stay_removed() {
-    assert_eq!(
-        crate::act::parse_mode("physical").err().unwrap().code,
-        "BAD_ARGS"
-    );
-    let err = crate::run(&["focus".to_string(), "w-1".to_string()]).unwrap_err();
-    assert_eq!(err.code, "DISABLED");
-}
-
-#[test]
 fn snapshot_ids_must_be_safe() {
     assert!(crate::store::is_valid_sid("s1a2b3c4d5"));
     assert!(!crate::store::is_valid_sid("s1a2b3c4d5e6f7g8h9i0j1k2l3"));
@@ -206,9 +193,6 @@ fn every_command_is_documented_in_the_skill() {
     let skill = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/SKILL.md"))
         .expect("读不到 SKILL.md");
     for spec in crate::commands::COMMANDS {
-        if matches!(spec.name, "focus" | "scrollinto") {
-            continue; // 已禁用 / 是 scrollitem 的别名
-        }
         assert!(
             skill.contains(spec.name),
             "命令 {} 没写进 SKILL.md（agent 会不知道它存在）",
@@ -300,7 +284,7 @@ fn windows_json_schema_is_stable() {
         assert!(w["exstyle"].is_number());
     }
 
-    // 默认视图必须保持旧行为：只要可见窗口。
+    // 默认视图只列可见窗口。
     let visible =
         crate::telemetry::windows_cmd(&Args::new(&argv(&[]))).expect("desk windows 应该成功");
     for w in visible["windows"].as_array().unwrap() {

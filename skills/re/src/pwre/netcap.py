@@ -1,6 +1,6 @@
 """抓包层：mitmproxy 启停、flow 列表/详情、HAR 导出。
 
-mitmproxy 是可选依赖，import 全部放函数里：顶层 import 失败会被 cli 吞成"尚未实现"骨架。
+mitmproxy 是可选依赖，import 全部放函数里：缺依赖时只在调用处报错，不影响其他命令。
 设备侧代理由 re dev proxy 设，这里只管主机侧。
 """
 
@@ -300,7 +300,7 @@ def export(outdir, flow_id, fmt: str = "har") -> Path:
 
 
 def add_parser(subparsers) -> None:
-    """re net 的完整子命令树；由 cli._add_optional 调用。"""
+    """re net 的完整子命令树；由 cli 直接注册。"""
     parser = subparsers.add_parser("net", help="抓包：mitmproxy 启停、flow 列表/详情/HAR 导出")
     operations = parser.add_subparsers(dest="net_cmd", metavar="<操作>")
     capture = operations.add_parser("capture", help="抓包代理：start / stop / status")

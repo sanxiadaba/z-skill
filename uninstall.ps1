@@ -8,12 +8,13 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = $PSScriptRoot
 . (Join-Path $repoRoot 'scripts\zskill-common.ps1')
 $skillNames = Get-SkillNames -RepoRoot $repoRoot
-$dshHome = Join-Path $env:USERPROFILE '.dsh'
+$dshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
 $skillsRoot = Join-Path $dshHome 'skills'
 $agentsPath = Join-Path $dshHome 'AGENTS.md'
 $rulesPath = Join-Path $repoRoot 'rules\AGENTS.md'
 $browserApp = Join-Path (Join-Path $dshHome 'browser') 'app'
 $browserAppSrc = Join-Path $repoRoot 'skills\edge-browser\app'
+$shotcraftDir = if ($env:VIDEO_SHOTCRAFT_DIR) { $env:VIDEO_SHOTCRAFT_DIR } else { Join-Path (Split-Path -Parent $repoRoot) 'video-shotcraft' }
 
 function Remove-ManagedLink([string]$Path, [string]$ExpectedSource, [string]$Label) {
     if (-not (Test-Path -LiteralPath $Path)) { return }
@@ -35,6 +36,7 @@ try {
     foreach ($name in $skillNames) {
         Remove-ManagedLink (Join-Path $skillsRoot $name) (Join-Path $repoRoot (Join-Path 'skills' $name)) "skill link ($name)"
     }
+    Remove-ManagedLink (Join-Path $skillsRoot 'video-shotcraft') $shotcraftDir "skill link (video-shotcraft)"
     if (Test-Path -LiteralPath $agentsPath) {
         $item = Get-Item -LiteralPath $agentsPath -Force
         if ($item.LinkType -eq 'SymbolicLink') {

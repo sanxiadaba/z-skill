@@ -49,6 +49,10 @@ of `scripts\` and turns both destinations into directory junctions:
 - `%USERPROFILE%\.dsh\browser\app` -> `skills\edge-browser\app` (runtime)
 - `%USERPROFILE%\.dsh\skills\edge-browser` -> `skills\edge-browser` (skill root)
 
+These paths show the default `DSH_HOME=~/.dsh`; when `DSH_HOME` is set the
+install, CLI and bridge use `$DSH_HOME\browser` and `$DSH_HOME\skills`. The
+`DSH_EDGE_DATA` environment variable still overrides the browser data directory.
+
 Nothing is copied, so the installed bridge always runs the code in this checkout and
 the skill always matches the repository — no reinstall after a pull. It also creates
 `dshedge.cmd` / `dshedge.ps1` in `%APPDATA%\npm`. Existing junctions are replaced;
@@ -63,22 +67,9 @@ node "$env:USERPROFILE\.dsh\browser\app\cli.mjs" status
 
 ## Quick start
 
-```powershell
-dshedge live ensure          # start/attach the persistent daily Edge
-dshedge live restart         # if the daily browser is stuck
-dshedge live tabs
-dshedge live open https://example.com
-dshedge live snapshot
-dshedge live shot C:\temp\page.png --full
-```
-
-For the separate automation profile:
-
-```powershell
-dshedge status
-dshedge start
-dshedge open https://example.com
-```
+The agent workflow — `live` first, core loop, selectors and safety — lives in
+[SKILL.md](SKILL.md); command and HTTP details live in
+[references/api.md](references/api.md).
 
 ## Architecture
 
@@ -130,32 +121,10 @@ HTTP API.
 Prefer URL substrings or full tab ids for `--tab`; numeric indexes shift when tabs
 open or close.
 
-## Security
+## Security and limits
 
-- The bridge binds to `127.0.0.1` and requires `x-dsh-token` from
-  `~/.dsh/browser/state.json`.
-- The daily CDP port `9449` is local but has **no authentication**. Any local process
-  that can reach it can control the daily browser. Do not expose or forward it.
-- Profiles contain cookies, sessions and potentially saved passwords. Treat them as
-  private and keep this tool on a trusted machine.
-- `live ensure` may restart the daily Edge to acquire CDP, using
-  `--restore-last-session`. It closes only windows using the daily profile; other
-  Edge profiles are left alone. Save unsaved form input before running it.
-- `stop --all` closes the automation Edge only, not the daily browser.
-
-## Limitations
-
-- Windows only (Edge discovery and process management are Windows-specific).
-- One Edge instance per profile; the port must be free.
-- Page helpers (`eval`, `click`, `text`, ...) operate on the top frame. Same-process
-  iframes can be read with `frames` and `--frame`; OOPIF/cross-origin frames and
-  service workers need raw browser-level CDP (`--tab browser`) with `Target` sessions.
-- The CLI remembers tabs it activated or opened. If you switch tabs manually, use a
-  URL substring or full tab id instead of `--tab active`.
-- `edge://` targets may be restricted by Edge regardless of this tool.
-- Sticky/fixed elements can repeat across stitched segments of a >16384px full-page shot.
-- The live/daily profile does not auto-accept `beforeunload` dialogs; automation does.
-- This is a local developer tool, not a hardened multi-user service.
+Security model and agent safety rules: [SKILL.md](SKILL.md#safety). Known
+limitations: [references/api.md](references/api.md#limitations).
 
 ## Tests
 

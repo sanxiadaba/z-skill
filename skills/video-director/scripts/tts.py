@@ -1,5 +1,9 @@
 """Synthesize narration with edge-tts (concurrent, incremental, hash-cached).
 
+`|` splits a line into sequential subtitle cues; each segment is synthesized
+separately and the clips are joined with a short pause, so the spoken break
+matches the cue split. Word boundaries are re-timed to the joined clip.
+
 Reads:  project.json (voice), src/data/narration.json
 Writes: public/audio/vo/<id>.wav (48 kHz mono, trimmed), src/data/vo.json
 """
@@ -10,16 +14,59 @@ import json
 import subprocess
 import sys
 import wave
+from _ffmpeg import ffmpeg_bin
 from pathlib import Path
 
 import numpy as np
 
 SR = 48000
+SEGMENT_PAUSE = 0.20  # seconds of silence inserted at each `|`
+TTS_VERSION = 2  # bump when the synthesis/assembly algorithm changes
+
+
+def split_read(read: str):
+    """Split the TTS script on `|`; each non-empty part is synthesized separately."""
+    return [p.strip() for p in str(read).split("|") if p.strip()]
+
+
+def voice_key(voice: str, rate: str, read: str) -> str:
+    """Voice cache key; the raw `read` (with `|`) keeps cue layout in the key.
+
+    Must stay identical to `_util.mjs` `voiceKey()`. Moving a `|` changes the
+    segmented synthesis and subtitle cut, so the cached clip must be rebuilt
+    even when the flattened text is unchanged.
+    """
+    return hashlib.sha1(f"{voice}|{rate}|{read}".encode("utf-8")).hexdigest()[:16]
+
+
+def compose_segments(segments, pause_s: float = SEGMENT_PAUSE, sr: int = SR):
+    """Join per-segment audio with silence and re-time word boundaries.
+
+    `segments` is a list of `(samples, words)` with word times relative to that
+    segment's audio. Returns `(joined_samples, words)` with word times relative
+    to the joined audio.
+    """
+    if not segments:
+        return np.zeros(0, dtype=np.float64), []
+    pause = int(round(pause_s * sr))
+    total = sum(len(seg) for seg, _ in segments) + pause * (len(segments) - 1)
+    out = np.zeros(total, dtype=np.float64)
+    words = []
+    pos = 0
+    for i, (seg, seg_words) in enumerate(segments):
+        if i:
+            pos += pause
+        out[pos : pos + len(seg)] = seg
+        offset = pos / sr
+        for w in seg_words:
+            words.append({"t": round(w["t"] + offset, 3), "d": w.get("d", 0), "text": w["text"]})
+        pos += len(seg)
+    return out, words
 
 
 def decode_to_float(path: Path) -> np.ndarray:
     raw = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", str(SR), "-f", "f32le", "-"],
+        [ffmpeg_bin(), "-v", "error", "-i", str(path), "-ac", "1", "-ar", str(SR), "-f", "f32le", "-"],
         check=True,
         capture_output=True,
     ).stdout
@@ -90,33 +137,59 @@ async def main():
     todo = []
     for ln in lines:
         lid = ln["id"]
-        read = ln["read"].replace("|", "")
-        key = hashlib.sha1(f"{voice}|{rate}|{read}".encode("utf-8")).hexdigest()[:16]
-        cached = lid in result and result[lid].get("key") == key and (out_dir / f"{lid}.wav").exists()
+        key = voice_key(voice, rate, str(ln["read"]))
+        cached = (
+            lid in result
+            and result[lid].get("key") == key
+            and result[lid].get("tts_version") == TTS_VERSION
+            and (out_dir / f"{lid}.wav").exists()
+        )
         if cached and not args.force:
             continue
-        todo.append((ln, read, key))
+        todo.append((ln, key))
     print(f"tts: {len(lines)} lines, {len(todo)} to synthesize, voice={voice} rate={rate}")
     if todo:
-        jobs = []
-        for ln, read, key in todo:
-            mp3 = tmp_dir / f"{ln['id']}.mp3"
-            jobs.append(synth(read, voice, rate, mp3, sem))
-        words_list = await asyncio.gather(*jobs)
-        for (ln, read, key), words in zip(todo, words_list):
+        async def synth_line(ln):
+            parts = split_read(ln["read"])
+            if not parts:
+                raise RuntimeError(f"tts: {ln['id']} has empty read text")
+            jobs = [synth(part, voice, rate, tmp_dir / f"{ln['id']}.{i}.mp3", sem) for i, part in enumerate(parts)]
+            return await asyncio.gather(*jobs)
+
+        words_list = await asyncio.gather(*(synth_line(ln) for ln, _ in todo))
+        lead = int(0.03 * SR)
+        tail = int(0.16 * SR)
+        fade = int(0.008 * SR)
+        for (ln, key), seg_words_list in zip(todo, words_list):
             lid = ln["id"]
-            x = decode_to_float(tmp_dir / f"{lid}.mp3")
-            s, e = speech_bounds(x)
-            s2 = max(0, s - int(0.03 * SR))
-            e2 = min(len(x), e + int(0.16 * SR))
-            y = x[s2:e2].copy()
-            fade = int(0.008 * SR)
+            segments = []
+            for i, words in enumerate(seg_words_list):
+                x = decode_to_float(tmp_dir / f"{lid}.{i}.mp3")
+                s, e = speech_bounds(x)
+                seg = x[s:e].copy()
+                off = s / SR
+                adj_seg = [
+                    {"t": round(max(0.0, w["t"] - off), 3), "d": round(w["d"], 3), "text": w["text"]}
+                    for w in words
+                ]
+                segments.append((seg, adj_seg))
+            joined, words = compose_segments(segments)
+            y = np.concatenate([np.zeros(lead), joined, np.zeros(tail)])
             y[:fade] *= np.linspace(0, 1, fade)
             y[-fade:] *= np.linspace(1, 0, fade)
             write_wav(out_dir / f"{lid}.wav", y)
-            off = s2 / SR
-            adj = [{"t": round(max(0.0, w["t"] - off), 3), "d": round(w["d"], 3), "text": w["text"]} for w in words]
-            result[lid] = {"key": key, "dur": round(len(y) / SR, 3), "words": adj, "text": ln["text"], "read": ln["read"]}
+            adj = [
+                {"t": round(max(0.0, w["t"] + lead / SR), 3), "d": round(w["d"], 3), "text": w["text"]}
+                for w in words
+            ]
+            result[lid] = {
+                "key": key,
+                "tts_version": TTS_VERSION,
+                "dur": round(len(y) / SR, 3),
+                "words": adj,
+                "text": ln["text"],
+                "read": ln["read"],
+            }
             print(f"  {lid}  {len(y) / SR:5.2f}s  {ln['text'].replace('|', '')}")
     ids = {ln["id"] for ln in lines}
     result = {k: v for k, v in result.items() if k in ids}

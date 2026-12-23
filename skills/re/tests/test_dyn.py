@@ -188,4 +188,4 @@ def test_parser_and_cli(monkeypatch):
         monkeypatch.setitem(sys.modules, "frida", None)
         assert main(["dyn", "ps", "re-api35"]) == 3
     assert all(name in out.getvalue() for name in EXPECTED)
-    assert "frida==16.7.19" in err.getvalue() and "尚未实现" not in err.getvalue()
+    assert "frida==16.7.19" in err.getvalue()

@@ -252,47 +252,98 @@ def require(name: str) -> str:
 # ---------------------------------------------------------------- 下载
 
 
-def _proxy_map() -> dict:
-    """环境变量优先，其次 Windows 注册表（DSH 进程常常拿不到最新的环境变量）。
+def _proxy_from_server(server: str) -> dict:
+    """把 Windows ProxyServer 字符串解析成 urllib 的代理映射。
 
-    Windows 的 ProxyServer 可能是 `http=...;https=...` 或裸 `host:port`；按协议拆开。
-    urllib 不支持 SOCKS，遇到时明确拒绝，别让下载在连接阶段给出难懂错误。
+    可能是裸 ``host:port``，也可能是 ``http=...;https=...``。只支持 HTTP(S)
+    代理；遇到 SOCKS 明确拒绝，不让下载在连接阶段给出难懂错误。
     """
-    def proxy(value: str) -> str:
-        text = value.strip()
-        if text.lower().startswith(("socks://", "socks5://", "socks5h://")):
-            raise ReError("不支持 SOCKS 代理下载", hint="改用 HTTP(S) 代理，例如 HTTPS_PROXY=http://127.0.0.1:7890", code=3)
-        return text if "://" in text else f"http://{text}"
+    text = str(server or "").strip()
+    if not text:
+        return {}
 
-    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY"):
+    def one(value: str) -> str:
+        item = value.strip()
+        if item.lower().startswith(("socks://", "socks4://", "socks5://", "socks5h://")):
+            raise ReError(
+                "不支持 SOCKS 代理下载",
+                hint="改用 HTTP(S) 代理，例如 HTTPS_PROXY=http://proxy.local:8080",
+                code=3,
+            )
+        return item if "://" in item else f"http://{item}"
+
+    if "=" not in text:
+        selected = one(text)
+        return {"http": selected, "https": selected}
+    mapping = {}
+    for item in text.split(";"):
+        if "=" not in item:
+            continue
+        scheme, value = item.split("=", 1)
+        scheme = scheme.strip().lower()
+        if scheme in ("socks", "socks4", "socks5", "socks5h"):
+            raise ReError(
+                "不支持 SOCKS 代理下载",
+                hint="改用 HTTP(S) 代理，例如 HTTPS_PROXY=http://proxy.local:8080",
+                code=3,
+            )
+        if scheme in ("http", "https") and value.strip():
+            mapping[scheme] = one(value)
+    return mapping
+
+
+def _read_registry(key_path: str, names: list[str]) -> dict:
+    """读取 HKCU 下某个键的值；不可用时返回空字典（测试可替换本函数）。"""
+    try:
+        import winreg
+    except ImportError:
+        return {}
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+            out = {}
+            for name in names:
+                try:
+                    value, _ = winreg.QueryValueEx(key, name)
+                except OSError:
+                    continue
+                out[name] = value
+            return out
+    except OSError:
+        return {}
+
+
+def _windows_proxy_map() -> dict:
+    """WinINET Internet Settings 优先，缺失时回退 HKCU\\Environment。
+
+    WinINET 明确 ProxyEnable=0 时视为用户关闭了系统代理，不再回退到旧键。
+    """
+    wininet = _read_registry(
+        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ["ProxyEnable", "ProxyServer", "ProxyOverride"],
+    )
+    if "ProxyEnable" in wininet:
+        if not wininet.get("ProxyEnable"):
+            return {}
+        return _proxy_from_server(wininet.get("ProxyServer", ""))
+    legacy = _read_registry("Environment", ["ProxyEnable", "ProxyServer"])
+    if legacy.get("ProxyEnable") and legacy.get("ProxyServer"):
+        return _proxy_from_server(legacy["ProxyServer"])
+    return {}
+
+
+def _proxy_map() -> dict:
+    """环境变量优先，其次 Windows 系统代理（WinINET → HKCU\\Environment）。
+
+    DSH 进程常常拿不到最新的环境变量；Windows 上还要读 WinINET 系统代理。
+    """
+    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
         value = os.environ.get(key)
         if value:
-            selected = proxy(value)
+            selected = _proxy_from_server(value)
             if key.lower() in ("all_proxy", "http_proxy"):
-                return {"http": selected, "https": selected}
-            return {"https": selected}
-    if os.name == "nt":
-        try:
-            import winreg
-
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment") as key:
-                enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
-                if enabled:
-                    server, _ = winreg.QueryValueEx(key, "ProxyServer")
-                    if server:
-                        if "=" in server:
-                            mapping = {}
-                            for item in server.split(";"):
-                                if "=" in item:
-                                    scheme, value = item.split("=", 1)
-                                    mapping[scheme.strip().lower()] = proxy(value)
-                            if mapping:
-                                return mapping
-                        selected = proxy(server)
-                        return {"http": selected, "https": selected}
-        except OSError:
-            pass
-    return {}
+                return {"http": selected.get("http", selected.get("https", "")), "https": selected.get("https", selected.get("http", ""))}
+            return {"https": selected.get("https", selected.get("http", ""))}
+    return _windows_proxy_map()
 
 
 def _proxy_url() -> str | None:

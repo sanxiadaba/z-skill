@@ -4,6 +4,7 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {parseArgs, resolveProject, readJson} from './_util.mjs';
 import {verifyAudioStamp, verifyRenderStamp, writeStamp} from './_guard.mjs';
+import {ffmpegBin, ffprobeBin} from './_ffmpeg.mjs';
 
 const a = parseArgs();
 const project = resolveProject(a);
@@ -22,9 +23,9 @@ if (mode === 'final') {
     process.exit(1);
   }
 }
-const ff = spawnSync('ffmpeg', ['-y', '-v', 'error', '-i', video, '-i', audio, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-movflags', '+faststart', out], {stdio: 'inherit'});
+const ff = spawnSync(ffmpegBin(), ['-y', '-v', 'error', '-i', video, '-i', audio, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-movflags', '+faststart', out], {stdio: 'inherit'});
 if (ff.status !== 0) process.exit(ff.status ?? 1);
-const pr = spawnSync('ffprobe', ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', out], {encoding: 'utf8'});
+const pr = spawnSync(ffprobeBin(), ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', out], {encoding: 'utf8'});
 if (pr.status !== 0) {
   console.error(pr.stderr);
   process.exit(1);

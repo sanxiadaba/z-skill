@@ -3,7 +3,10 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Z-SKILL personalization baseline: working DeepSeek default, optional model routes, CUA off, OpenDesign failover. Profile overrides still win.",
+  "description": "Z-SKILL generic credential-pool failover plugin. Rotates an active credential pointer through configured source refs on quota/credential failures, then falls back to a configured route. All provider, model and credential names come from configuration.",
+  "scripts": {
+    "test": "node --test test/failover.test.mjs"
+  },
   "exports": {
     "./failover": "./failover.js",
     "./failover/locale/*.json": "./failover/locale/*.json",

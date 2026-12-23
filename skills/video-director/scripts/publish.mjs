@@ -8,6 +8,7 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {parseArgs, readJson, resolveProject} from './_util.mjs';
 import {verifyFreshness} from './_guard.mjs';
+import {ffmpegBin} from './_ffmpeg.mjs';
 import {
   PUBLICATION_LABELS,
   PROVENANCE_LABELS,
@@ -41,7 +42,7 @@ if (stale.length) {
 if (!hasLedger(project)) {
   fail(
     '.dsh/facts.json is missing; 发布信息.md/来源与许可.md must come from the video facts ledger ' +
-      '(run new.mjs or facts init --video and fill claims/sources/environments/coverage/video.review)',
+      '(run new.mjs, then fill claims/sources/environments/coverage/review)',
   );
 }
 
@@ -109,7 +110,7 @@ if (coverRequested) {
   if (checkMode) {
     if (!fs.existsSync(coverPath)) checkProblems.push('封面.png is missing (run publish.mjs)');
   } else {
-    const r = spawnSync('ffmpeg', ['-v', 'error', '-y', '-ss', t.toFixed(4), '-i', videoPath, '-frames:v', '1', coverPath], {cwd: project, stdio: 'inherit'});
+    const r = spawnSync(ffmpegBin(), ['-v', 'error', '-y', '-ss', t.toFixed(4), '-i', videoPath, '-frames:v', '1', coverPath], {cwd: project, stdio: 'inherit'});
     if (r.status !== 0) process.exit(r.status ?? 1);
   }
   coverNote = `- 封面：\`封面.png\`（成片 ${t} 秒处取帧）`;
@@ -130,9 +131,8 @@ if (chapters.length) lines.push('## 章节', '', '```', ...chapters, '```', '');
 lines.push('## 标签', '', tags.join(', '), '');
 
 const sources = citations.sources || [];
-const environments = citations.environments || [];
 lines.push('## 引用资料', '');
-lines.push('> 本节与片尾引用、`来源与许可.md` 均由 `.dsh/facts.json` 生成；要改引用请更新账本后重新构建，不要手改本文件。', '');
+lines.push('> 对外只列视频覆盖内 supported claims 引用的外部权威来源（本地实测证据、运行环境与 artifact 只保留在 `.dsh/facts.json`，不对外展示）；本节与片尾引用、`来源与许可.md` 同源，要改引用请更新账本后重新构建，不要手改本文件。', '');
 if (sources.length) {
   sources.forEach((s, i) => {
     lines.push(`${i + 1}. ${s.citation}`);
@@ -145,24 +145,18 @@ if (sources.length) {
     lines.push(`   - ${bits.join('；')}`);
     if (s.url) lines.push(`   - URL：${s.url}`);
     if (s.license) lines.push(`   - 许可：${s.license}`);
-    if (Array.isArray(s.usedBy) && s.usedBy.length) lines.push(`   - 用于：${s.usedBy.join(', ')}`);
   });
   lines.push('');
 } else {
   lines.push('（本片没有外部引用资料）', '');
-}
-if (environments.length) {
-  lines.push('### 实测环境', '');
-  for (const e of environments) lines.push(`- ${e.summary}`);
-  lines.push('');
 }
 
 // ---- 来源与许可.md ----------------------------------------------------------
 const srcLines = [];
 srcLines.push('# 来源与许可', '');
 srcLines.push('<!-- facts-source-doc:v1; generated from .dsh/facts.json; do not edit -->');
-srcLines.push('> 本文件由 `facts` 账本自动生成，与片尾引用、`发布信息.md` 同源；请勿手改。来源/许可变更请更新 `.dsh/facts.json`（`facts source`/`facts claim` 与视频覆盖、独立审查），素材许可写 `project.json.credits`，然后重新构建。', '');
-srcLines.push('- 账本：`.dsh/facts.json`（视频覆盖内的 supported claims 所引用的来源与环境）');
+srcLines.push('> 本文件由 `facts` 账本自动生成，与片尾引用、`发布信息.md` 同源；请勿手改。对外只列外部权威来源；本地实测证据、运行环境与 artifact 保留在账本，不对外展示。来源/许可变更请更新 `.dsh/facts.json`（`facts source`/`facts claim` 与视频覆盖、独立审查），素材许可写 `project.json.credits`，然后重新构建。', '');
+srcLines.push('- 账本：`.dsh/facts.json`（完整取证记录保留在账本；对外引用 = 视频覆盖内 supported claims 引用的外部权威来源）');
 srcLines.push('- 生成规则：固定头 `facts-source-doc:v1`；`check.mjs --strict` 会重新生成并逐字比对，手改或账本漂移会失败');
 srcLines.push('', '## 来源与引用', '');
 if (sources.length) {
@@ -175,45 +169,19 @@ if (sources.length) {
       srcLines.push(`- 版次状态：${label(PUBLICATION_LABELS, s.publicationStatus || 'unknown')}（${s.publicationStatus || 'unknown'}）`);
     }
     srcLines.push(`- 定位：${s.locator}`);
-    srcLines.push(`- URL：${s.url || '未提供'}`);
+    srcLines.push(`- URL：${s.url || '（无链接的外部权威来源：按标准/论文出处引用）'}`);
     srcLines.push(`- 许可：${s.license || '未标注'}`);
-    srcLines.push(`- 用户提供：${s.provenance === 'user-provided' ? '是' : '否'}`);
-    if (s.usedBy?.length) srcLines.push(`- 用于 claim：${s.usedBy.join(', ')}`);
-    if (s.artifact?.path) {
-      srcLines.push(`- artifact：\`${s.artifact.path}\`${s.artifact.sha256 ? `（sha256 \`${s.artifact.sha256}\`）` : ''}`);
-    }
     if (s.note) srcLines.push(`- 备注：${s.note}`);
     srcLines.push('- 原文摘录：');
     for (const line of String(s.excerpt || '').split(/\r?\n/)) srcLines.push(`  > ${line}`);
     srcLines.push('');
   });
 } else {
-  srcLines.push('（本片没有外部引用来源）', '');
-}
-srcLines.push('## 实测环境', '');
-if (environments.length) {
-  for (const e of environments) {
-    srcLines.push(`### ${e.id} · ${e.label || ''}`.trim(), '');
-    srcLines.push(`- ${e.summary}`);
-    if (e.usedBy?.length) srcLines.push(`- 用于 claim：${e.usedBy.join(', ')}`);
-    srcLines.push('');
-  }
-} else {
-  srcLines.push('（本片没有实测环境记录）', '');
-}
-srcLines.push('## 用户提供材料', '');
-const userSources = sources.filter((s) => s.provenance === 'user-provided');
-if (userSources.length) {
-  for (const s of userSources) {
-    srcLines.push(`- \`${s.id}\`：${s.citation}；定位：${s.locator}；artifact：\`${s.artifact?.path || '未记录'}\``);
-  }
-  srcLines.push('');
-} else {
-  srcLines.push('无。', '');
+  srcLines.push('（本片没有外部权威引用来源）', '');
 }
 srcLines.push('## 素材许可（project.json.credits）', '', credits, '');
 srcLines.push('## 说明', '');
-srcLines.push('- 片尾引用只列出视频覆盖内 fact segment 所引用且 supported 的 claim 涉及的来源与环境；完整记录（含未使用的取证）在 `.dsh/facts.json`。', '');
+srcLines.push('- 对外引用只列出视频覆盖内 fact segment 所引用且 supported 的 claim 涉及的外部权威来源；本地实测日志、本地头文件/artifact、运行环境与用户提供私有材料只保存在 `.dsh/facts.json`，不对外展示。', '');
 
 const infoOut = path.resolve(project, a.out || '发布信息.md');
 const sourceDocOut = path.resolve(project, '来源与许可.md');
@@ -241,5 +209,5 @@ if (checkMode) {
   fs.writeFileSync(sourceDocOut, sourceDocText, 'utf8');
   if (!tags.length) console.warn('publish: warning: project.json.publish.tags is empty');
   console.log(`publish: ${path.relative(project, infoOut)} (${duration}, ${chapters.length} chapter(s), ${sources.length} citation(s))`);
-  console.log(`publish: ${path.relative(project, sourceDocOut)} (${sources.length} source(s), ${environments.length} environment(s))`);
+  console.log(`publish: ${path.relative(project, sourceDocOut)} (${sources.length} external source(s); local evidence stays in .dsh/facts.json)`);
 }

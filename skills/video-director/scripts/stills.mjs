@@ -28,7 +28,14 @@ const outDir = path.resolve(project, a.out || 'out/stills');
 fs.mkdirSync(outDir, {recursive: true});
 for (const n of frames) {
   const file = path.join(outDir, `f_${String(n).padStart(4, '0')}.png`);
-  console.log(`still ${n} -> ${path.relative(project, file)}`);
-  run('npx', ['remotion', 'still', 'src/index.ts', 'Main', file, `--frame=${n}`, '--log=error'], project);
+  // Pass a project-relative output path: cmd.exe/shell quoting on Windows must
+  // not depend on spaces or non-ASCII characters in the absolute project path.
+  const rel = path.relative(project, file).split(path.sep).join('/');
+  console.log(`still ${n} -> ${rel}`);
+  run('npx', ['remotion', 'still', 'src/index.ts', 'Main', rel, `--frame=${n}`, '--log=error'], project);
+  if (!fs.existsSync(file) || fs.statSync(file).size === 0) {
+    console.error(`stills: expected output was not written: ${file}`);
+    process.exit(1);
+  }
 }
 console.log(`stills: ${frames.length} frame(s) -> ${path.relative(project, outDir)}`);

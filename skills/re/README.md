@@ -67,7 +67,9 @@ Linux / macOS 把 `.venv\Scripts` 换成 `.venv/bin`，`.\\re.cmd` 换成 `./re.
 
 `setup --rizin` 约 110 MB，`setup --ghidra` 约 570 MB（另外按需下 JDK，约 200 MB）；`setup --blutter`
 克隆 blutter 并准备 ICU/Capstone，首次 `re aot` 还会按目标 Dart 版本构建 Dart VM（需要 CMake/Ninja/MSVC 和网络）。
-下载支持断点续传与重试；网络慢可以设 `HTTPS_PROXY`。可选工具（`upx`/`apktool`/`jadx`）放进
+下载支持断点续传与重试；网络慢/需要系统代理时先读 `skills/work/references/network.md`，
+可用 `node <work>/scripts/net.mjs run -- .\re.cmd setup --rizin` 自动探测环境变量/系统代理并注入子进程
+（只支持 HTTP(S) 代理，SOCKS 会明确拒绝；凭据不进 argv/日志）。可选工具（`upx`/`apktool`/`jadx`）放进
 `%LOCALAPPDATA%\dsh-re\tools`，`re doctor` 会显示有没有；blutter 也在 `tools`，或用 `RE_BLUTTER_DIR` 指定已有 checkout。
 
 都装在 `%LOCALAPPDATA%\dsh-re`（`DSH_RE_DATA` 可改），不进仓库、不进 PATH，卸载删掉这个目录即可。
@@ -96,3 +98,33 @@ New-Item -ItemType Junction -Path "$env:USERPROFILE\.dsh\skills\re" -Target "<z-
 ## 许可
 
 MIT。
+
+### 第三方工具：blutter
+
+`re setup --blutter` 按需 clone https://github.com/worawit/blutter（固定 commit），
+blutter 不在本仓库中分发（not redistributed）。blutter 采用 MIT 许可：
+
+MIT License
+
+Copyright (c) 2023 Worawit Wangwarunyoo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+blutter 的 setup/下载脚本会从各自上游项目获取 ICU、Capstone 和 Dart SDK 产物；
+这些下载内容仍适用其各自许可，本仓库不捆绑它们。

@@ -10,18 +10,15 @@
  * an authorization is genuine, that a reviewer is independent, or that a
  * review was produced by a different agent.  Gate, plan, review and
  * brainstorm files are writable by the same author the gate is reminding.
- * It also does not stop arbitrary code: shell tools have no static target and
- * are authorized by the root session's project binding plus a valid gate.
- * The gate exists to make "every deliverable change needs an active task
- * gate" hard to forget, and to make failures visible.
- *
- * B1 boundary: all shell tools require the task gate (there is no read-shell
- * allowlist yet).
+ * Active-gate-only: a project with no active task gate (no gate file, or a
+ * valid draft/done/inactive gate) is unmanaged; ordinary tool calls are
+ * allowed and no read-only shell classification is attempted.  Active gates
+ * are fully evaluated, and corrupt/unreadable/unknown gates, bad bindings or
+ * an unresolvable root session fail closed.
  */
 import { createHash } from 'node:crypto'
 import {
   appendFileSync,
-  existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
@@ -78,6 +75,7 @@ const COORDINATION_TOOLS = new Set([
   'workflow',
   'job_kill',
 ])
+const SHELL_TOOLS = new Set(['pwsh', 'bash', 'shell', 'sh', 'zsh'])
 const PLUGIN_MANAGER_READ_ACTIONS = new Set([
   'list_plugins',
   'list_bundles',
@@ -238,6 +236,16 @@ function isDirectory(path) {
     return statSync(path).isDirectory()
   } catch {
     return false
+  }
+}
+
+function gateEntryPresent(directory) {
+  try {
+    lstatSync(join(directory, '.dsh', 'gate.json'))
+    return true
+  } catch (error) {
+    if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return false
+    return true
   }
 }
 
@@ -506,7 +514,7 @@ function findGateProject(target) {
   let directory = dirname(target)
   if (isDirectory(target)) directory = target
   for (;;) {
-    if (existsSync(join(directory, '.dsh', 'gate.json')) && !isExcludedProjectRoot(directory)) {
+    if (gateEntryPresent(directory) && !isExcludedProjectRoot(directory)) {
       return directory
     }
     const up = dirname(directory)
@@ -572,15 +580,29 @@ function maybeBindActiveGate(rootSessionId, projectRoot) {
 
 function readRootBinding(rootSessionId) {
   if (!isSafeSessionId(rootSessionId)) {
-    return { ok: false, reason: 'root session id is not usable for a binding', missing: 'binding' }
+    return {
+      ok: false,
+      absent: false,
+      reason: 'root session id is not usable for a binding',
+      missing: 'binding',
+    }
   }
   let text
   try {
     text = readFileSync(rootBindingPath(rootSessionId), 'utf8')
-  } catch {
+  } catch (error) {
+    if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
+      return {
+        ok: false,
+        absent: true,
+        reason: `no root-session binding at ${rootBindingPath(rootSessionId)}`,
+        missing: 'binding',
+      }
+    }
     return {
       ok: false,
-      reason: `no root-session binding at ${rootBindingPath(rootSessionId)}`,
+      absent: false,
+      reason: `cannot read root-session binding at ${rootBindingPath(rootSessionId)}: ${errorMessage(error)}`,
       missing: 'binding',
     }
   }
@@ -588,13 +610,28 @@ function readRootBinding(rootSessionId) {
   try {
     data = JSON.parse(text)
   } catch {
-    return { ok: false, reason: 'root-session binding is not valid JSON', missing: 'binding' }
+    return {
+      ok: false,
+      absent: false,
+      reason: 'root-session binding is not valid JSON',
+      missing: 'binding',
+    }
   }
   if (!isRecord(data)) {
-    return { ok: false, reason: 'root-session binding is not a JSON object', missing: 'binding' }
+    return {
+      ok: false,
+      absent: false,
+      reason: 'root-session binding is not a JSON object',
+      missing: 'binding',
+    }
   }
   if (typeof data.rootSessionId === 'string' && data.rootSessionId !== rootSessionId) {
-    return { ok: false, reason: 'root-session binding belongs to another session', missing: 'binding' }
+    return {
+      ok: false,
+      absent: false,
+      reason: 'root-session binding belongs to another session',
+      missing: 'binding',
+    }
   }
 
   const candidates = []
@@ -605,7 +642,12 @@ function readRootBinding(rootSessionId) {
     }
   }
   if (candidates.length === 0) {
-    return { ok: false, reason: 'root-session binding has no projectRoot', missing: 'binding' }
+    return {
+      ok: false,
+      absent: false,
+      reason: 'root-session binding has no projectRoot',
+      missing: 'binding',
+    }
   }
 
   const unique = []
@@ -613,6 +655,7 @@ function readRootBinding(rootSessionId) {
     if (!nonEmptyString(candidate) || !isAbsolute(candidate)) {
       return {
         ok: false,
+        absent: false,
         reason: 'root-session binding projectRoot is not an absolute path',
         missing: 'binding',
       }
@@ -620,16 +663,131 @@ function readRootBinding(rootSessionId) {
     if (!unique.some((value) => samePath(value, candidate))) unique.push(candidate)
   }
   if (unique.length === 0) {
-    return { ok: false, reason: 'root-session binding has no projectRoot', missing: 'binding' }
+    return {
+      ok: false,
+      absent: false,
+      reason: 'root-session binding has no projectRoot',
+      missing: 'binding',
+    }
   }
   if (unique.length > 1) {
     return {
       ok: false,
+      absent: false,
       reason: 'root-session binding has multiple candidate projects',
       missing: 'binding',
     }
   }
-  return { ok: true, projectRoot: resolve(unique[0]) }
+  return { ok: true, absent: false, projectRoot: resolve(unique[0]) }
+}
+
+/* --------------------------------------------------------------------------
+ * Shell gate resolution and conservative read-only shell classification.
+ * ------------------------------------------------------------------------ */
+
+/**
+ * Classify the gate file at `projectRoot` without evaluating it.  Only a
+ * missing file or a parsed object whose status is a non-active string counts
+ * as "no active task gate"; every unreadable, malformed or shape-invalid gate
+ * is reported separately so callers fail closed instead of treating it as
+ * absent.
+ */
+function inspectGateLifecycle(projectRoot) {
+  const gatePath = join(projectRoot, '.dsh', 'gate.json')
+  let stats
+  try {
+    stats = lstatSync(gatePath)
+  } catch (error) {
+    if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
+      return { state: 'missing', gatePath }
+    }
+    return { state: 'unreadable', gatePath }
+  }
+  if (!stats.isFile() && !stats.isSymbolicLink()) return { state: 'unreadable', gatePath }
+  let bytes
+  try {
+    bytes = readFileSync(gatePath)
+  } catch {
+    return { state: 'unreadable', gatePath }
+  }
+  let gate
+  try {
+    gate = JSON.parse(bytes.toString('utf8'))
+  } catch {
+    return { state: 'invalid', gatePath }
+  }
+  if (!isRecord(gate) || typeof gate.status !== 'string') return { state: 'invalid', gatePath }
+  if (gate.status === 'active') return { state: 'active', gatePath }
+  if (gate.status === 'draft' || gate.status === 'inactive' || gate.status === 'done') {
+    return { state: 'inactive', gatePath }
+  }
+  return { state: 'invalid', gatePath }
+}
+
+/**
+ * Resolve the shell's effective working directory.  An explicit workdir/cwd
+ * argument wins (relative values resolve against the session cwd); absent
+ * arguments fall back to the session cwd.  Any invalid explicit value fails
+ * closed.
+ */
+function resolveShellEffectiveCwd(execution) {
+  const args = argumentsRecord(execution?.arguments)
+  const hasWorkdir = args !== null && Object.prototype.hasOwnProperty.call(args, 'workdir')
+  const hasCwd = args !== null && Object.prototype.hasOwnProperty.call(args, 'cwd')
+  const session = sessionCwd(execution)
+  if (!hasWorkdir && !hasCwd) {
+    if (!nonEmptyString(session) || !isAbsolute(session)) {
+      return { ok: false, reason: 'session cwd is unavailable' }
+    }
+    try {
+      const real = realpathSync(resolve(session))
+      if (!statSync(real).isDirectory()) {
+        return { ok: false, reason: `session cwd is not a directory: ${session}` }
+      }
+      return { ok: true, cwd: real }
+    } catch (error) {
+      return { ok: false, reason: `session cwd cannot be resolved: ${errorMessage(error)}` }
+    }
+  }
+  const raw = hasWorkdir ? args.workdir : args.cwd
+  if (typeof raw !== 'string' || raw.trim() === '' || raw.includes('\0')) {
+    return { ok: false, reason: 'shell workdir argument is invalid' }
+  }
+  let base
+  if (isAbsolute(raw)) {
+    base = resolve(raw)
+  } else if (nonEmptyString(session) && isAbsolute(session)) {
+    base = resolve(session, raw)
+  } else {
+    return { ok: false, reason: 'relative shell workdir has no session cwd' }
+  }
+  try {
+    const real = realpathSync(base)
+    if (!statSync(real).isDirectory()) {
+      return { ok: false, reason: `shell workdir is not a directory: ${base}` }
+    }
+    return { ok: true, cwd: real }
+  } catch (error) {
+    return { ok: false, reason: `shell workdir cannot be resolved: ${errorMessage(error)}` }
+  }
+}
+
+function findGateProjectFromDirectory(directory) {
+  let current
+  try {
+    current = realpathSync(directory)
+    if (!statSync(current).isDirectory()) return null
+  } catch {
+    return null
+  }
+  for (;;) {
+    if (gateEntryPresent(current) && !isExcludedProjectRoot(current)) {
+      return current
+    }
+    const up = dirname(current)
+    if (up === current) return null
+    current = up
+  }
 }
 
 /* --------------------------------------------------------------------------
@@ -1086,7 +1244,7 @@ function blockReason(tool, summary, missing, gatePath) {
     text += ` (missing: ${missing.join(', ')})`
   }
   if (gatePath) text += `; gate: ${gatePath}`
-  return `${text}. Without a valid task gate, only process records under a real project's .dsh/ are allowed.`
+  return `${text}. Without a valid active task gate, ordinary tools are allowed in unmanaged projects; active, corrupt or unreadable gates still fail closed.`
 }
 
 function deny(record, tool, code, summary, missing) {
@@ -1124,143 +1282,107 @@ function applyEvaluation(record, tool, evaluation) {
   )
 }
 
-function decideTargets(execution, tool, record) {
-  const targets = record.targets
-  const infos = targets.map((target) => ({
-    target,
-    gateProject: findGateProject(target),
-    dshRoot: dshContainerFor(target),
-  }))
-
-  const gateProjects = []
-  for (const info of infos) {
-    if (
-      info.gateProject &&
-      !gateProjects.some((project) => samePath(project, info.gateProject))
-    ) {
-      gateProjects.push(info.gateProject)
-    }
-  }
-
-  if (gateProjects.length > 1) {
-    return deny(
-      record,
-      tool,
-      'CROSS_PROJECT',
-      'targets span multiple projects; cross-project tool calls are rejected',
-      ['cross-project'],
-    )
-  }
-
-  if (gateProjects.length === 1) {
-    const projectRoot = gateProjects[0]
-    if (infos.some((info) => !info.gateProject)) {
-      return deny(
-        record,
-        tool,
-        'MIXED_TARGETS',
-        'targets mix a project with paths outside projects; the whole call is rejected',
-        ['mixed-targets'],
-      )
-    }
-    const dshDir = join(projectRoot, '.dsh')
-    const inDsh = infos.filter((info) => strictlyWithin(dshDir, info.target))
-    if (inDsh.length > 0 && inDsh.length < infos.length) {
-      return deny(
-        record,
-        tool,
-        'MIXED_TARGETS',
-        'mixed .dsh and non-.dsh targets are rejected overall',
-        ['mixed-dsh'],
-      )
-    }
-    maybeBindActiveGate(record.rootSessionId, projectRoot)
-    if (inDsh.length === infos.length) {
-      record.projectRoot = projectRoot
-      return allow(
-        record,
-        'process records under a real project .dsh are exempt from the task gate',
-      )
-    }
-    const evaluation = evaluateProjectGate(projectRoot, targets, { mode: 'project' })
-    return applyEvaluation(record, tool, evaluation)
-  }
-
-  const dshInfos = infos.filter((info) => info.dshRoot)
-  if (dshInfos.length > 0) {
-    const dshRoots = []
-    for (const info of dshInfos) {
-      if (!dshRoots.some((root) => samePath(root, info.dshRoot))) dshRoots.push(info.dshRoot)
-    }
-    if (dshRoots.length > 1) {
-      return deny(
-        record,
-        tool,
-        'CROSS_PROJECT',
-        'targets span multiple .dsh areas; cross-project tool calls are rejected',
-        ['cross-project'],
-      )
-    }
-    if (dshInfos.length !== infos.length) {
-      return deny(
-        record,
-        tool,
-        'MIXED_TARGETS',
-        'mixed .dsh and non-.dsh targets are rejected overall',
-        ['mixed-dsh'],
-      )
-    }
-    record.projectRoot = dshRoots[0]
-    return allow(record, 'process records under a real project .dsh are exempt from the task gate')
-  }
-
-  return decideViaBinding(execution, tool, record)
-}
-
-function decideViaBinding(execution, tool, record) {
-  const mode = record.targets.length > 0 ? 'external' : 'targetless'
+function resolveGateBinding(record, tool) {
   if (!nonEmptyString(record.rootSessionId)) {
-    return deny(
-      record,
-      tool,
-      'ROOT_SESSION_UNRESOLVED',
-      'cannot resolve the root session needed for the project binding',
-      ['root-session'],
-    )
+    return {
+      denial: deny(
+        record,
+        tool,
+        'ROOT_SESSION_UNRESOLVED',
+        'cannot resolve the root session needed for the project binding',
+        ['root-session'],
+      ),
+    }
   }
   const binding = readRootBinding(record.rootSessionId)
-  if (!binding.ok) {
-    return deny(record, tool, 'BINDING_MISSING', binding.reason, [binding.missing || 'binding'])
+  if (!binding.ok && !binding.absent) {
+    return {
+      denial: deny(
+        record,
+        tool,
+        binding.missing === 'binding' ? 'BINDING_MISSING' : 'BINDING_INVALID',
+        binding.reason,
+        [binding.missing || 'binding'],
+      ),
+    }
   }
-  let boundRoot
+  if (!binding.ok) return { bindingRoot: null }
   try {
-    boundRoot = realpathSync(binding.projectRoot)
-    if (!statSync(boundRoot).isDirectory()) throw new Error('not a directory')
+    const real = realpathSync(binding.projectRoot)
+    if (!statSync(real).isDirectory()) throw new Error('not a directory')
+    if (isExcludedProjectRoot(real)) {
+      return {
+        denial: deny(
+          record,
+          tool,
+          'BINDING_MISSING',
+          'root-session binding points to DSH_HOME, a profile, the user home, or one of their ancestors',
+          ['binding-project'],
+        ),
+      }
+    }
+    return { bindingRoot: real }
   } catch {
-    return deny(
-      record,
-      tool,
-      'BINDING_MISSING',
-      `project root in the root-session binding is missing: ${binding.projectRoot}`,
-      ['binding-project'],
-    )
+    return {
+      denial: deny(
+        record,
+        tool,
+        'BINDING_MISSING',
+        `project root in the root-session binding is missing: ${binding.projectRoot}`,
+        ['binding-project'],
+      ),
+    }
   }
-  if (isExcludedProjectRoot(boundRoot)) {
-    return deny(
-      record,
-      tool,
-      'BINDING_MISSING',
-      'root-session binding points to DSH_HOME, a profile, the user home, or one of their ancestors',
-      ['binding-project'],
-    )
+}
+
+function sessionGateProject(execution) {
+  const cwd = sessionCwd(execution)
+  if (!nonEmptyString(cwd) || !isAbsolute(cwd)) return null
+  return findGateProjectFromDirectory(cwd)
+}
+
+function uniqueGateRoots(roots) {
+  const result = []
+  for (const root of roots) {
+    if (nonEmptyString(root) && !result.some((candidate) => samePath(candidate, root))) {
+      result.push(root)
+    }
   }
-  record.projectRoot = boundRoot
-  const evaluation = evaluateProjectGate(boundRoot, record.targets, { mode })
-  return applyEvaluation(record, tool, evaluation)
+  return result
+}
+
+function decideByGateCandidates(record, tool, roots, targets, modeForRoot) {
+  const active = []
+  for (const root of uniqueGateRoots(roots)) {
+    const lifecycle = inspectGateLifecycle(root)
+    if (lifecycle.state === 'invalid' || lifecycle.state === 'unreadable') {
+      record.projectRoot = root
+      record.gatePath = lifecycle.gatePath
+      return deny(
+        record,
+        tool,
+        lifecycle.state === 'unreadable' ? 'GATE_UNREADABLE' : 'GATE_INVALID',
+        `task gate is ${lifecycle.state}`,
+        ['gate'],
+      )
+    }
+    if (lifecycle.state === 'active') active.push(root)
+  }
+  if (active.length === 0) return allow(record, 'no active task gate; tool allowed')
+  for (const root of active) {
+    record.projectRoot = root
+    maybeBindActiveGate(record.rootSessionId, root)
+    const evaluation = evaluateProjectGate(root, targets, { mode: modeForRoot(root) })
+    const denial = applyEvaluation(record, tool, evaluation)
+    if (denial !== null) return denial
+  }
+  return null
 }
 
 function decideGatedTool(execution, tool, record) {
-  const cwd = sessionCwd(execution)
+  const bindingCheck = resolveGateBinding(record, tool)
+  if (bindingCheck.denial) return bindingCheck.denial
+  const bindingRoot = bindingCheck.bindingRoot ?? null
 
   if (TARGET_TOOLS.has(tool)) {
     const rawTargets = extractTargets(tool, execution?.arguments)
@@ -1273,6 +1395,7 @@ function decideGatedTool(execution, tool, record) {
         ['target'],
       )
     }
+    const cwd = sessionCwd(execution)
     const resolved = []
     for (const raw of rawTargets) {
       try {
@@ -1292,10 +1415,55 @@ function decideGatedTool(execution, tool, record) {
       }
     }
     record.targets = uniquePaths(resolved)
-    return decideTargets(execution, tool, record)
+    const processRoots = []
+    let allProcessRecords = record.targets.length > 0
+    for (const target of record.targets) {
+      const container = dshContainerFor(target)
+      if (!container) {
+        allProcessRecords = false
+        break
+      }
+      if (!processRoots.some((root) => samePath(root, container))) processRoots.push(container)
+    }
+    if (allProcessRecords && processRoots.length === 1) {
+      record.projectRoot = processRoots[0]
+      maybeBindActiveGate(record.rootSessionId, processRoots[0])
+      return allow(record, 'process records under a real project .dsh are exempt from the task gate')
+    }
+    const roots = []
+    for (const target of record.targets) {
+      const project = findGateProject(target)
+      if (project) roots.push(project)
+    }
+    const cwdProject = sessionGateProject(execution)
+    if (cwdProject) roots.push(cwdProject)
+    if (bindingRoot) roots.push(bindingRoot)
+    return decideByGateCandidates(record, tool, roots, record.targets, (root) =>
+      record.targets.length > 0 && record.targets.every((target) => within(root, target))
+        ? 'project'
+        : 'external',
+    )
   }
 
-  return decideViaBinding(execution, tool, record)
+  if (SHELL_TOOLS.has(tool)) {
+    const effective = resolveShellEffectiveCwd(execution)
+    if (!effective.ok) {
+      return deny(record, tool, 'SHELL_WORKDIR_INVALID', effective.reason, ['workdir'])
+    }
+    const roots = []
+    if (bindingRoot) roots.push(bindingRoot)
+    const effectiveProject = findGateProjectFromDirectory(effective.cwd)
+    if (effectiveProject) roots.push(effectiveProject)
+    const cwdProject = sessionGateProject(execution)
+    if (cwdProject) roots.push(cwdProject)
+    return decideByGateCandidates(record, tool, roots, [], () => 'targetless')
+  }
+
+  const roots = []
+  const cwdProject = sessionGateProject(execution)
+  if (cwdProject) roots.push(cwdProject)
+  if (bindingRoot) roots.push(bindingRoot)
+  return decideByGateCandidates(record, tool, roots, [], () => 'targetless')
 }
 
 function makeGuard(ctx, rootSessionOf) {

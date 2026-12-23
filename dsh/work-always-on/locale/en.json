@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Work always-on",
-    "description": "One bundle, two rows. work-always-on injects the installed work skill into each new main agent's system prompt as a zskill:work section and adopts live main agents after reload; subagents are skipped. zskill-gate is a separate tools-only write gate driven by the target project's .dsh/gate.json and root-session binding: read-only/coordination tools are allowlisted, other tools need a valid gate, and decisions are logged under ~/.dsh/zskill/logs. This is a reminder gate, not a security boundary; when the plugin is missing there is no gate. Disabling/uninstalling removes its live sections and/or guard as applicable."
+    "description": "One bundle, two rows. work-always-on injects the installed work skill into each new main agent's system prompt as a zskill:work section and adopts live main agents after reload; subagents are skipped. zskill-gate is a separate tools-only write gate driven by the target project's .dsh/gate.json and root-session binding: read-only and coordination tools are allowed, and gated tools are constrained only when an active gate exists; with no active gate they are allowed. Decisions are logged under ~/.dsh/zskill/logs. This is a reminder gate, not a security boundary; when the plugin is missing there is no gate."
   }
 }

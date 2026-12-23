@@ -13,13 +13,14 @@ from pathlib import Path
 
 import numpy as np
 from scipy.io import wavfile
+from _ffmpeg import ffmpeg_bin
 
 SR = 48000
 
 
 def load(path):
     raw = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(path), "-ac", "2", "-ar", str(SR), "-f", "f32le", "-"],
+        [ffmpeg_bin(), "-v", "error", "-i", str(path), "-ac", "2", "-ar", str(SR), "-f", "f32le", "-"],
         check=True,
         capture_output=True,
     ).stdout
@@ -28,7 +29,7 @@ def load(path):
 
 def measure(path):
     r = subprocess.run(
-        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path), "-af", "ebur128=peak=true", "-f", "null", "-"],
+        [ffmpeg_bin(), "-hide_banner", "-nostats", "-i", str(path), "-af", "ebur128=peak=true", "-f", "null", "-"],
         capture_output=True,
         text=True,
     )
@@ -156,10 +157,21 @@ def main():
             if not p.exists():
                 raise FileNotFoundError(f"public/{f}")
             clip = load(p)
+            # Optional trim (durationFrames/durationInFrames; duration is seconds).
+            frames = e.get("durationFrames", e.get("durationInFrames"))
+            if frames is not None:
+                n = int(round(float(frames) / fps * SR))
+                if n > 0:
+                    clip = clip[:n]
+            elif e.get("duration") is not None:
+                n = int(round(float(e["duration"]) * SR))
+                if n > 0:
+                    clip = clip[:n]
             pos = max(0, int(round(at / fps * SR)))
             end = min(n_total, pos + len(clip))
             if end > pos:
-                sfx_track[pos:end] += clip[: end - pos] * float(e.get("vol", 1.0)) * sfx_vol
+                volume = float(e.get("vol", e.get("volume", 1.0)))
+                sfx_track[pos:end] += clip[: end - pos] * volume * sfx_vol
         except Exception as err:  # noqa: BLE001 - collect and report
             errors.append(f"audio-plan[{idx}]: {err}")
     if errors:
@@ -207,7 +219,7 @@ def main():
     for _ in range(3):
         af = f"volume={gain:.2f}dB,alimiter=limit={limit_lin:.4f}:level=false:latency=true"
         subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", "-i", str(premix), "-af", af, "-ar", str(SR), "-ac", "2", "-c:a", "pcm_s16le", str(dest)],
+            [ffmpeg_bin(), "-y", "-v", "error", "-i", str(premix), "-af", af, "-ar", str(SR), "-ac", "2", "-c:a", "pcm_s16le", str(dest)],
             check=True,
         )
         final_i, final_tp = measure(dest)

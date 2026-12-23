@@ -1,6 +1,6 @@
-// Helpers for the shared facts ledger maintained by ../work/scripts/facts.mjs.
-// video-director never keeps its own copy of the evidence model: the ledger is
-// the single source and the CLI in work does the mechanical validation.
+// Helpers around the shared work facts ledger and the video-owned extension.
+// video-director reads .dsh/facts.json only; video-facts.mjs owns the video
+// extension (.dsh/video-facts.json) and does the video-side mechanical checks.
 import fs from 'node:fs';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
@@ -9,9 +9,12 @@ import {fileURLToPath} from 'node:url';
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 export const skillDir = path.dirname(scriptsDir);
 export const workFactsScript = path.resolve(skillDir, '..', 'work', 'scripts', 'facts.mjs');
+export const videoFactsScript = path.join(scriptsDir, 'video-facts.mjs');
 
 export const ledgerFile = (project) => path.join(project, '.dsh', 'facts.json');
 export const hasLedger = (project) => fs.existsSync(ledgerFile(project));
+export const videoFactsFile = (project) => path.join(project, '.dsh', 'video-facts.json');
+export const hasVideoFacts = (project) => fs.existsSync(videoFactsFile(project));
 
 export const readLedger = (project) => JSON.parse(fs.readFileSync(ledgerFile(project), 'utf8'));
 
@@ -33,11 +36,35 @@ export function runFacts(project, args, {inherit = false} = {}) {
   };
 }
 
-/** Run `facts check --json` and turn its result into check.mjs error lines. */
+function runCli(script, project, args, {inherit = false} = {}) {
+  if (!fs.existsSync(script)) {
+    throw new Error(`tool not found: ${script}`);
+  }
+  const r = spawnSync(process.execPath, [script, ...args, '--project', project], {
+    cwd: project,
+    encoding: 'utf8',
+    stdio: inherit ? 'inherit' : ['ignore', 'pipe', 'pipe'],
+    maxBuffer: 128 * 1024 * 1024,
+  });
+  return {
+    status: r.status ?? 1,
+    stdout: r.stdout || '',
+    stderr: r.stderr || '',
+    error: r.error ? r.error.message : null,
+  };
+}
+
+export function runVideoFacts(project, args, opts = {}) {
+  return runCli(videoFactsScript, project, args, opts);
+}
+
+/** Run the video facts check (which itself calls work facts check) or the plain work check. */
 export function factsCheck(project, {video = false} = {}) {
   let r;
   try {
-    r = runFacts(project, [...(video ? ['check', '--video'] : ['check']), '--json']);
+    r = video
+      ? runVideoFacts(project, ['check', '--json'])
+      : runFacts(project, ['check', '--json']);
   } catch (e) {
     return {ok: false, errors: [e.message], summary: null};
   }
@@ -66,12 +93,12 @@ export function factsCheck(project, {video = false} = {}) {
   return {ok: false, errors, summary: null};
 }
 
-/** `facts cite --video --format json` (stdout is the canonical citation JSON). */
+/** Video-scoped citation data (video-facts cite), then public filtering (external authoritative sources only). */
 export function citationData(project) {
-  const r = runFacts(project, ['cite', '--video', '--format', 'json']);
+  const r = runVideoFacts(project, ['cite', '--format', 'json']);
   if (r.status !== 0) {
     const raw = `${r.stderr || ''}${r.stdout || ''}`.trim();
-    throw new Error(raw || `facts cite --video failed with exit ${r.status}`);
+    throw new Error(raw || `video-facts cite failed with exit ${r.status}`);
   }
   let data;
   try {
@@ -79,7 +106,10 @@ export function citationData(project) {
   } catch (e) {
     throw new Error(`cannot parse facts cite JSON: ${e.message}`);
   }
-  return {data, text: r.stdout};
+  const ledger = readLedger(project);
+  const enriched = enrichCitations(project, data);
+  const filtered = filterPublicCitations(enriched, ledger);
+  return {data: filtered, text: JSON.stringify(filtered, null, 2) + '\n'};
 }
 
 const SOURCE_VIEW_FIELDS = [
@@ -98,7 +128,8 @@ const SOURCE_VIEW_FIELDS = [
 /**
  * facts cite keeps the stable citation fields. Displaying edition status and
  * license needs a few more ledger fields, so join them back by source id.
- * references.json itself stays exactly what `facts cite` emitted.
+ * Public references then filter to external authoritative sources (see
+ * filterPublicCitations); local evidence stays only in the ledger.
  */
 export function enrichCitations(project, data) {
   const ledger = readLedger(project);
@@ -112,6 +143,83 @@ export function enrichCitations(project, data) {
       return out;
     }),
   };
+}
+
+/** External http(s) URL, excluding loopback/private hosts and localhost. */
+export function isExternalHttpUrl(value) {
+  if (typeof value !== 'string' || !value.trim()) return false;
+  let u;
+  try {
+    u = new URL(value.trim());
+  } catch {
+    return false;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  const host = u.hostname.toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.local') || host === '::1' || host === '[::1]') return false;
+  if (/^127\./.test(host) || /^0\./.test(host)) return false;
+  if (/^10\./.test(host) || /^192\.168\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host)) return false;
+  return true;
+}
+
+const normalizeUrl = (url) => {
+  try {
+    const u = new URL(String(url).trim());
+    u.hash = '';
+    return u.toString().replace(/\/+$/, '').toLowerCase();
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Public references are for viewers: external authoritative sources only.
+ * Local lab evidence, local headers/artifacts, local environments and
+ * user-provided private material stay in the facts ledger, never here.
+ * A URL is not mandatory: standards/books/papers can be cited without one.
+ */
+export function isPublicCitation(source) {
+  if (!source || typeof source !== 'object') return false;
+  const type = String(source.type || '');
+  const prov = String(source.provenance || '');
+  if (prov === 'user-provided') return false;
+  const hasUrl = typeof source.url === 'string' && source.url.trim() !== '';
+  // If a URL is given it must be external; localhost/private/local-file URLs
+  // never count as a public authoritative source (URL is optional for docs/standards/papers).
+  if (hasUrl && !isExternalHttpUrl(source.url)) return false;
+  const external = isExternalHttpUrl(source.url);
+  if (type === 'official-doc' || type === 'paper') return prov === 'official' || prov === 'independent';
+  if (type === 'standard') {
+    return (prov === 'official' || prov === 'independent') && ['formal', 'superseded'].includes(String(source.publicationStatus || ''));
+  }
+  if (type === 'source-code' || type === 'dynamic-data') {
+    return (prov === 'official' || prov === 'independent') && external;
+  }
+  if (type === 'other') return external;
+  return false;
+}
+
+/** Filter facts cite data to external authoritative sources; keep original ledger untouched. */
+export function filterPublicCitations(data, ledger) {
+  const byId = new Map((ledger?.sources || []).map((s) => [s.id, s]));
+  const kept = [];
+  const byUrl = new Map();
+  for (const item of data?.sources || []) {
+    const full = byId.get(item.id) || {};
+    const merged = {...full, ...item};
+    if (!isPublicCitation(merged)) continue;
+    const key = normalizeUrl(merged.url);
+    if (key && byUrl.has(key)) {
+      const prev = byUrl.get(key);
+      const used = new Set([...(prev.usedBy || []), ...(item.usedBy || [])]);
+      prev.usedBy = [...used];
+      continue;
+    }
+    const out = {...item};
+    if (key) byUrl.set(key, out);
+    kept.push(out);
+  }
+  return {...data, sources: kept, environments: []};
 }
 
 export const TYPE_LABELS = {

@@ -11,8 +11,6 @@ export const srtTimeMs = (ms) => {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(r).padStart(3, '0')}`;
 };
 
-export const srtTime = (frame, fps) => srtTimeMs(frameToMs(frame, fps));
-
 /** Cues in the same order as srt.mjs emits them. */
 export const timelineCues = (timeline) => {
   const fps = Number(timeline.fps);

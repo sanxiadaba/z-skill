@@ -2,7 +2,6 @@
 
 import argparse
 import datetime as _dt
-import importlib
 import os
 import re
 import shutil
@@ -10,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import __version__, aot, apk, armvec, blob, chip, decompile, diff, disasm, emu, engines, firmware, fwmap, gate, hexfile, mem, native, patch, peres, proto, repack, scan, serialport, unpack
+from . import __version__, aot, apk, armvec, blob, case, chip, decompile, device, diff, disasm, dyn, emu, engines, firmware, fwmap, gate, hexfile, lvcli, mem, native, netcap, patch, peres, proto, repack, scan, serialport, unpack, wincli
 from .detect import FileInfo, entropy, packer_name, packed_reasons, sniff
 from .errors import ReError
 from .fread import read_limited
@@ -354,42 +353,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--all", action="store_true", help="装齐 java + rizin + ghidra + blutter")
     p.set_defaults(func=cmd_setup)
 
-    # 四簇（设备/插桩/抓包/证据）各自带 add_parser；模块没合入时给个明确的骨架，
-    # 让并行开发期也能 `re dev list` 这种调用拿到"尚未实现"而不是 argparse 的 invalid choice。
-    _add_optional(sub, "dev", "设备/模拟器生命周期")
-    _add_optional(sub, "dyn", "frida 插桩")
-    _add_optional(sub, "net", "抓包与 flow")
-    _add_optional(sub, "case", "证据目录与报告")
-    _add_optional(sub, "win", "运行时窗口与卡死判定（走 desk）")
-    _add_optional(sub, "lv", "LabVIEW 产物：RSRC / LLB / VICD")
+    device.add_parser(sub)
+    dyn.add_parser(sub)
+    netcap.add_parser(sub)
+    case.add_parser(sub)
+    wincli.add_parser(sub)
+    lvcli.add_parser(sub)
 
     return parser
-
-
-# 子命令名 ≠ 模块名：R-01 是 device.py、R-03 是 netcap.py。
-# 不映射的话 `re dev`/`re net` 永远找不到模块，合入后也只会落到 stub。
-_OPTIONAL_MODULES = {"dev": "device", "dyn": "dyn", "net": "netcap", "case": "case", "win": "wincli", "lv": "lvcli"}
-
-
-def _add_optional(subparsers, name, help_text):
-    """模块在就让它自己注册子命令；不在就注册一个报 code=3 的骨架。"""
-    module = _OPTIONAL_MODULES.get(name, name)
-    try:
-        mod = importlib.import_module(f"pwre.{module}")
-    except ImportError:
-        mod = None
-    if mod is not None and hasattr(mod, "add_parser"):
-        mod.add_parser(subparsers)
-        return
-    p = subparsers.add_parser(name, help=help_text)
-    # 骨架也要吃下 `re dev list` 这种尾部参数（含 -x 形式）：否则 argparse 先报
-    # 用法错误（2），调用方看到的就不是"尚未实现"（3）。
-    p.add_argument("rest", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
-
-    def _stub(args, _name=name):
-        raise ReError(f"re {_name} 尚未实现", hint="该簇尚未合入当前分支", code=3)
-
-    p.set_defaults(func=_stub)
 
 
 def _byte(value: str) -> int:
@@ -1103,7 +1074,7 @@ def cmd_gate(args):
         hints.append("待验证线索：" + "、".join(reading["leads"]))
     lines.append("闸门线索  " + ("；".join(hints) if hints else "无（证据不足，按 gate.md 验证）"))
     for signal in result["signals"]:
-        lines.append(f"  {signal['weight']:+d} {signal['name']:<26} {signal['evidence']}")
+        lines.append(f"  {signal['name']:<26} {signal['evidence']}")
     probe = result.get("probe")
     if probe:
         state = "ok" if probe.get("ok") else f"失败({probe.get('error') or probe.get('status')})"

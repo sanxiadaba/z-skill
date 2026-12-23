@@ -4,8 +4,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {parseArgs, run} from './_util.mjs';
-import {hasLedger, ledgerFile, runFacts, workFactsScript} from './_facts.mjs';
+import {boundedNetworkEnv, getProxyEnv, parseArgs, run} from './_util.mjs';
+import {hasLedger, hasVideoFacts, runFacts, runVideoFacts, workFactsScript} from './_facts.mjs';
 
 const a = parseArgs();
 const targetArg = a._[0] || a.dir;
@@ -44,39 +44,49 @@ if (!hadPackageJson) {
   } catch {}
 }
 
-// Every new video project gets a video facts ledger. An existing ledger is
-// never reset, and nothing here invents claims, sources or coverage.
-if (hasLedger(target)) {
-  const file = ledgerFile(target);
-  let ledger;
-  try {
-    ledger = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch (e) {
-    console.error(`new: cannot parse existing ledger ${file}: ${e.message}`);
-    process.exit(1);
-  }
-  if (!ledger.video || typeof ledger.video !== 'object') {
-    ledger.video = {narration: 'src/data/narration.json', coverage: []};
-    fs.writeFileSync(file, JSON.stringify(ledger, null, 2) + '\n', 'utf8');
-    console.log(`facts ledger: kept existing ${path.relative(target, file)} and added video.narration/coverage`);
-  } else {
-    console.log(`facts ledger: kept existing ${path.relative(target, file)}`);
-  }
-} else {
-  const r = runFacts(target, ['init', '--video']);
+// Every new video project gets a work facts ledger + a video extension ledger.
+// Existing ledgers are never reset; nothing here invents claims/sources/coverage.
+if (!hasLedger(target)) {
+  const r = runFacts(target, ['init']);
   if (r.status !== 0) {
     console.error(`new: facts init failed: ${(r.stderr || r.stdout || '').trim()}`);
     process.exit(1);
   }
-  console.log('facts ledger: initialized .dsh/facts.json (video.narration, empty coverage)');
+  console.log('facts ledger: initialized .dsh/facts.json');
+}
+if (!hasVideoFacts(target)) {
+  const r = runVideoFacts(target, ['init']);
+  if (r.status !== 0) {
+    console.error(`new: video-facts init failed: ${(r.stderr || r.stdout || '').trim()}`);
+    process.exit(1);
+  }
+  console.log('video facts: initialized .dsh/video-facts.json (narration, empty coverage)');
 }
 
 if (!a['no-install']) {
-  console.log(`installing dependencies in ${target} ...`);
-  run('npm', ['install'], target);
+  let proxy;
+  try {
+    proxy = getProxyEnv();
+  } catch (e) {
+    console.error(`new: ${e.message}`);
+    process.exit(1);
+  }
+  for (const w of proxy.warnings) console.warn(`WARN: ${w}`);
+  console.log(`installing dependencies in ${target} (proxy: ${proxy.detection.proxy ? proxy.detection.source : 'direct'}) ...`);
+  run('npm', ['install'], target, {env: boundedNetworkEnv(proxy.env)});
 }
 console.log(`\nproject ready: ${target}`);
-console.log('next: edit project.json / src/data/narration.json / src/scenes/; fill the facts ledger per skills/work/references/facts.md:');
-console.log('      claim/source/environment records, video.coverage (one fact segment = one supported claim), independent reviews, then video.review');
+console.log('next (recommended: make full use of video-shotcraft; see references/shotcraft.md):');
+console.log('  1) node <SKILL>/scripts/shotcraft.mjs ensure');
+console.log('  2) read video-shotcraft SKILL.md + references/{pipeline,aesthetic-rules,final-review,sound-design}.md;');
+console.log('     scan cards with shotcraft.mjs search <keyword>; read chosen card (+ demo TSX if present) before implementing');
+console.log('  3) node <SKILL>/scripts/shotcraft.mjs storyboard init --project "' + target + '"');
+console.log('     fill lab/storyboard.json (visualDirection/motionPersonality/soundDirection/bgm + every shot card/cues/action/transitions/holdFrames/sfx)');
+console.log('     then: node <SKILL>/scripts/shotcraft.mjs storyboard check --project "' + target + '"');
+console.log('  4) edit project.json / src/data/narration.json (speech+subtitle rules); run speak.mjs:');
+console.log('     node <SKILL>/scripts/speak.mjs --project "' + target + '"');
+console.log('  5) write src/scenes/ from the storyboard + selected shotcraft cards; check stills before full render.');
+console.log('facts ledger: fill claims/sources/environments per skills/work/references/facts.md, then coverage/review in .dsh/video-facts.json:');
+console.log('      one fact segment = one supported claim; independent review binds narration+coverage+claims');
 console.log('      final build automatically generates references/publish/source files and runs the strict facts gate:');
 console.log('      node scripts/build.mjs --project "' + target + '"');

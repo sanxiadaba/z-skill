@@ -50,6 +50,3 @@ export const wordMatches = (line, word) => {
   }
   return matches;
 };
-
-/** Frames where `word` starts being spoken, in spoken order. */
-export const wordFrames = (line, word) => wordMatches(line, word).map((m) => m.frame);

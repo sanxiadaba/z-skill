@@ -42,10 +42,9 @@ def candidate_paths() -> list[Path]:
     on_path = shutil.which("desk.exe") or shutil.which("desk")
     if on_path and Path(on_path).suffix.lower() in (".exe", ""):
         add(Path(on_path))
-    # 安装成 skill junction / 旧布局时的回退。
+    # 安装成 skill junction 时的回退。
     home = Path.home()
     add(home / ".dsh" / "skills" / "desktop" / "desk.exe")
-    add(home / ".agents" / "skills" / "desktop" / "desk.exe")
     return found
 
 
@@ -121,7 +120,7 @@ def windows(*, all_windows: bool = False, pid: int | None = None,
     if not isinstance(data, dict) or "windows" not in data:
         raise ReError(
             "desk 的 windows 输出不是 {count, windows[]} 契约",
-            hint="重建 desktop 技能（build.cmd）；旧版裸数组形态已不再支持",
+            hint="重建 desktop 技能（build.cmd）",
             code=3,
         )
     return list(data.get("windows") or [])

@@ -21,9 +21,9 @@ from pwre.gate import gate  # noqa: E402
 
 TOP_KEYS = {"target", "signals", "probe", "patchability", "reading", "next_steps", "caveat"}
 TARGET_KEYS = {"kind", "path", "size"}
-SIGNAL_KEYS = {"name", "weight", "evidence"}
+SIGNAL_KEYS = {"name", "evidence"}
 PROBE_KEYS = {
-    "url", "ok", "status", "content_type", "error", "bytes", "note", "signals", "weight",
+    "url", "ok", "status", "content_type", "error", "bytes", "note", "signals",
 }
 PATCHABILITY_KEYS = {"obstacles", "surfaces", "note"}
 READING_KEYS = {"client_hints", "server_hints", "leads", "note"}
@@ -139,7 +139,6 @@ class StaticReadingTests(unittest.TestCase):
         })
         result = gate(path)
         signal = next(item for item in result["signals"] if item["name"] == "api_hosts")
-        self.assertEqual(signal["weight"], 0)
         self.assertEqual(signal["evidence"].count("https://api.example.com"), 1)
         self.assertIn("https://cdn.example.com", signal["evidence"])
         self.assertIn("api_hosts", result["reading"]["leads"])
@@ -165,7 +164,6 @@ class StaticReadingTests(unittest.TestCase):
                 self.assertTrue(step.strip())
             for item in result["signals"]:
                 self.assertEqual(set(item), SIGNAL_KEYS)
-                self.assertIsInstance(item["weight"], int)
 
 
 class BinaryReadingTests(unittest.TestCase):
@@ -256,7 +254,6 @@ class ProbeTests(unittest.TestCase):
         self.assertTrue(probe["ok"])
         self.assertEqual(probe["status"], 200)
         self.assertIsNone(probe["error"])
-        self.assertEqual(probe["weight"], 3)
         self.assertEqual(_JsonHandler.last_accept, "application/json")
         self.assertIn("probe_encrypted_envelope", {item["name"] for item in result["signals"]})
         self.assertIn("probe_encrypted_envelope", result["reading"]["leads"])
@@ -266,7 +263,6 @@ class ProbeTests(unittest.TestCase):
         result = gate(self.apk, probe_url=f"{self.base}/plain", timeout=2.0)
         probe = result["probe"]
         self.assertTrue(probe["ok"])
-        self.assertEqual(probe["weight"], -2)
         self.assertIn("probe_plaintext_json", {item["name"] for item in probe["signals"]})
         self.assertIn("probe_plaintext_json", result["reading"]["leads"])
         self.assertEqual(result["reading"]["client_hints"], [])
@@ -283,7 +279,6 @@ class ProbeTests(unittest.TestCase):
         probe = result["probe"]
         self.assertEqual(probe["status"], 401)
         self.assertIsNone(probe["error"])
-        self.assertEqual(probe["weight"], 2)
         self.assertIn("probe_auth_required", {item["name"] for item in probe["signals"]})
         self.assertIn("probe_auth_required", result["reading"]["leads"])
 
@@ -296,7 +291,6 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(set(probe), PROBE_KEYS)
         self.assertFalse(probe["ok"])
         self.assertTrue(probe["error"])
-        self.assertEqual(probe["weight"], 0)
         self.assertIn("probe_unreachable", {item["name"] for item in probe["signals"]})
         self.assertGreaterEqual(len(result["next_steps"]), 3)
 
@@ -305,7 +299,6 @@ class ProbeTests(unittest.TestCase):
         result = gate(self.apk, probe_url=f"{self.base}/redirect", timeout=2.0)
         self.assertEqual(_JsonHandler.hits - before, 1)
         self.assertEqual(result["probe"]["status"], 302)
-        self.assertEqual(result["probe"]["weight"], 0)
 
 
 if __name__ == "__main__":

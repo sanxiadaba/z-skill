@@ -5,7 +5,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$dsh = Join-Path $env:USERPROFILE '.dsh'
+$dsh = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
 $app = Join-Path $dsh 'browser\app'
 $skill = Join-Path $dsh 'skills\edge-browser'
 $npmBin = Join-Path $env:APPDATA 'npm'
@@ -40,5 +40,5 @@ if ($PurgeData) {
   Write-Host 'Removed runtime, skill, shims and browser profiles.'
 } else {
   Write-Host 'Removed runtime, skill and shims. Browser profiles were kept.'
-  Write-Host 'Re-run with -PurgeData to delete %USERPROFILE%\.dsh\browser as well.'
+  Write-Host 'Re-run with -PurgeData to delete DSH_HOME\browser as well (default %USERPROFILE%\.dsh\browser).'
 }

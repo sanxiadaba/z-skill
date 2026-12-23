@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {spawnSync} from 'node:child_process';
+import {download as netDownload} from './net.mjs';
 
 const SCHEMA = 1;
 const SOURCE_TYPES = new Set(['standard', 'source-code', 'official-doc', 'paper', 'dynamic-data', 'other']);
@@ -16,8 +17,7 @@ const ARTIFACT_TYPES = new Set(['text', 'markdown', 'json', 'html', 'xml', 'pdf'
 const MODALITIES = new Set(['normative', 'implementation', 'measured', 'dynamic', 'derived', 'opinion']);
 const STATUSES = new Set(['supported', 'partial', 'refuted', 'unverified', 'stale', 'disputed']);
 const TEXT_TYPES = new Set(['text', 'markdown', 'json', 'html', 'xml']);
-const VIDEO_KINDS = new Set(['fact', 'opinion', 'transition']);
-const BOOLEAN_OPTIONS = new Set(['video', 'json', 'force', 'help']);
+const BOOLEAN_OPTIONS = new Set(['json', 'force', 'help']);
 
 function parseArgs(argv) {
   const out = {_: []};
@@ -70,12 +70,11 @@ function defaultLedger(task = '') {
   return {schema: SCHEMA, task, claims: [], sources: [], environments: []};
 }
 
-function loadLedger(project, {create = false, video = false} = {}) {
+function loadLedger(project, {create = false} = {}) {
   const file = ledgerPath(project);
   if (!fs.existsSync(file)) {
     if (!create) fail(`ledger not found: ${file}; run "facts init --project <dir>"`);
     const data = defaultLedger();
-    if (video) data.video = {narration: 'src/data/narration.json', coverage: []};
     writeJsonFile(file, data);
     return data;
   }
@@ -107,15 +106,6 @@ function normalizeText(s) {
     .replace(/\uFEFF/g, '')
     .replace(/\s+/g, ' ')
     .trim();
-}
-
-// Mechanical hint only: a fact segment that visibly contains more than one
-// sentence/semicolon is very likely carrying multiple assertions in one claim.
-// The independent video.review must still verify assertion-level coverage.
-function looksLikeMultipleAssertions(s) {
-  const text = String(s ?? '').trim();
-  const body = text.replace(/[。！？；;]+$/u, '');
-  return /[。！？；;]/u.test(body);
 }
 
 function decodeBasicEntities(s) {
@@ -261,32 +251,42 @@ function resolveExecutable(spec, project, cwd) {
   return {executable: stored, executableSha256: hash.toLowerCase()};
 }
 
-async function downloadSource(url, destDir, fallbackName) {
-  let res;
+async function downloadSource(url, destDir, fallbackName, options = {}) {
+  let name = '';
   try {
-    res = await fetch(url, {redirect: 'follow'});
+    name = path.basename(new URL(url).pathname);
+  } catch {
+    name = '';
+  }
+  if (!name) name = fallbackName || 'artifact';
+  fs.mkdirSync(destDir, {recursive: true});
+  const firstDest = path.join(destDir, name);
+  let result;
+  try {
+    result = await netDownload(url, firstDest, {
+      timeoutMs: options.timeoutMs,
+      maxBytes: options.maxBytes,
+      retries: options.retries,
+      expect: options.expect || 'auto',
+      retryDelayMs: options.retryDelayMs,
+    });
   } catch (e) {
     fail(`download failed for ${url}: ${e.message}`);
   }
-  if (!res.ok) fail(`download failed for ${url}: HTTP ${res.status}`);
-  const bytes = Buffer.from(await res.arrayBuffer());
-  const ct = res.headers.get('content-type') || '';
-  const original = path.basename(new URL(res.url || url).pathname);
-  let name = original || fallbackName || 'artifact';
-  if (!path.extname(name)) {
-    const ext = {pdf: '.pdf', image: '.img', json: '.json', html: '.html', xml: '.xml', text: '.txt'}[artifactTypeFromContentType(ct)] || '.bin';
-    name += ext;
+  let dest = result.dest;
+  if (!path.extname(dest)) {
+    const ext = {pdf: '.pdf', image: '.img', json: '.json', html: '.html', xml: '.xml', text: '.txt'}[artifactTypeFromContentType(result.contentType)] || '.bin';
+    const renamed = `${dest}${ext}`;
+    fs.renameSync(dest, renamed);
+    dest = renamed;
   }
-  fs.mkdirSync(destDir, {recursive: true});
-  const dest = path.join(destDir, name);
-  fs.writeFileSync(dest, bytes);
   return {
     dest,
-    bytes,
-    finalUrl: res.url || url,
-    httpStatus: res.status,
-    contentType: ct,
-    fetchedAt: nowIso(),
+    bytes: result.bytes,
+    finalUrl: result.finalUrl,
+    httpStatus: result.httpStatus,
+    contentType: result.contentType,
+    fetchedAt: result.fetchedAt,
   };
 }
 
@@ -505,33 +505,6 @@ function claimDigest(ledger, id, stack = []) {
   return sha256(JSON.stringify(claimDigestPayload(ledger, id, stack)));
 }
 
-function videoDigest(ledger, project) {
-  const narration = ledger.video?.narration || 'src/data/narration.json';
-  const abs = path.resolve(project, narration);
-  if (!fs.existsSync(abs)) throw new Error(`narration file not found: ${narration}`);
-  const narrationSha = sha256(fs.readFileSync(abs));
-  const claimDigests = {};
-  for (const cue of asArray(ledger.video?.coverage)) {
-    for (const seg of asArray(cue.segments)) {
-      for (const cid of asArray(seg.claims)) {
-        if (claimDigests[cid] !== undefined) continue;
-        try {
-          claimDigests[cid] = claimDigest(ledger, cid);
-        } catch (e) {
-          claimDigests[cid] = {error: e.message};
-        }
-      }
-    }
-  }
-  return sha256(JSON.stringify({
-    schema: SCHEMA,
-    narration,
-    narrationSha,
-    coverage: ledger.video?.coverage || [],
-    claimDigests,
-  }));
-}
-
 function validateClaim(c, ledger, project, errors, sourceUsage) {
   const id = c?.id || '(missing id)';
   const bad = (msg) => errors.push(`claim ${id}: ${msg}`);
@@ -562,7 +535,7 @@ function validateClaim(c, ledger, project, errors, sourceUsage) {
     return;
   }
   if (c.modality === 'opinion') {
-    bad('an opinion cannot have status=supported; mark the narration segment opinion instead');
+    bad('an opinion cannot have status=supported');
     return;
   }
   const review = c.review;
@@ -624,117 +597,12 @@ function validateClaim(c, ledger, project, errors, sourceUsage) {
   }
 }
 
-function validateVideo(ledger, project, errors, {requireReview = false} = {}) {
-  const video = ledger.video;
-  if (!video) {
-    if (requireReview) errors.push('video: no video block in facts ledger');
-    return;
-  }
-  for (const k of ['coverage']) if (!Array.isArray(video[k])) errors.push(`video.${k} must be an array`);
-  const coverage = asArray(video.coverage);
-  const narrationRel = video.narration || 'src/data/narration.json';
-  const narrationAbs = path.resolve(project, narrationRel);
-  if (!fs.existsSync(narrationAbs)) {
-    errors.push(`video: narration file not found: ${narrationRel}`);
-    return;
-  }
-  let narration;
-  try {
-    narration = JSON.parse(fs.readFileSync(narrationAbs, 'utf8'));
-  } catch (e) {
-    errors.push(`video: cannot parse narration ${narrationRel}: ${e.message}`);
-    return;
-  }
-  if (!Array.isArray(narration)) {
-    errors.push('video: narration must be an array');
-    return;
-  }
-  const narrationIds = new Set(narration.map((n) => n.id));
-  if (narrationIds.size !== narration.length) errors.push('video: narration cue ids are not unique');
-  const coverageIds = new Set();
-  for (const [i, cue] of coverage.entries()) {
-    if (!isNonEmpty(cue?.cue)) {
-      errors.push(`video.coverage[${i}]: cue id is required`);
-      continue;
-    }
-    if (coverageIds.has(cue.cue)) errors.push(`video.coverage: duplicate cue ${cue.cue}`);
-    coverageIds.add(cue.cue);
-    const n = narration.find((x) => x.id === cue.cue);
-    if (!n) {
-      errors.push(`video.coverage[${i}]: cue ${cue.cue} does not exist in narration`);
-      continue;
-    }
-    if (!Array.isArray(cue.segments) || cue.segments.length === 0) {
-      errors.push(`video ${cue.cue}: segments must be a non-empty array`);
-      continue;
-    }
-    const expectedText = String(n.text ?? '').replace(/\|/g, '');
-    const joined = cue.segments.map((s) => String(s.text ?? '')).join('');
-    if (joined !== expectedText) {
-      errors.push(`video ${cue.cue}: segment text concatenation does not equal narration text (expected ${JSON.stringify(expectedText)}, got ${JSON.stringify(joined)})`);
-    }
-    for (const [j, seg] of cue.segments.entries()) {
-      const kind = seg.kind;
-      if (kind === 'mixed') {
-        errors.push(`video ${cue.cue} segment ${j}: mixed must be split into fact/opinion/transition segments`);
-        continue;
-      }
-      if (!VIDEO_KINDS.has(kind)) {
-        errors.push(`video ${cue.cue} segment ${j}: kind must be fact, opinion or transition`);
-        continue;
-      }
-      if (!isNonEmpty(seg.text)) errors.push(`video ${cue.cue} segment ${j}: text is required`);
-      const claims = asArray(seg.claims);
-      if (kind === 'fact') {
-        if (claims.length !== 1) errors.push(`video ${cue.cue} segment ${j}: one fact segment must map to exactly one claim`);
-        else {
-          const c = ledger.claims.find((x) => x.id === claims[0]);
-          if (!c) errors.push(`video ${cue.cue} segment ${j}: unknown claim ${claims[0]}`);
-          else {
-            if (c.status !== 'supported') errors.push(`video ${cue.cue} segment ${j}: claim ${c.id} is ${c.status}, not supported`);
-            if (normalizeText(c.statement) !== normalizeText(seg.text)) {
-              errors.push(`video ${cue.cue} segment ${j}: claim ${c.id} statement does not equal the factual narration segment`);
-            }
-            if (looksLikeMultipleAssertions(seg.text)) {
-              errors.push(`video ${cue.cue} segment ${j}: fact segment appears to contain multiple assertions; split it into separate fact segments (mechanical hint; video.review makes the final assertion check)`);
-            }
-          }
-        }
-      } else if (claims.length) {
-        errors.push(`video ${cue.cue} segment ${j}: ${kind} segment must not carry factual claims`);
-      }
-    }
-  }
-  for (const n of narration) if (!coverageIds.has(n.id)) errors.push(`video: missing coverage for narration cue ${n.id}`);
-  if (requireReview) {
-    const r = video.review;
-    if (!r || typeof r !== 'object') errors.push('video: independent video.review is required');
-    else {
-      if (!isNonEmpty(r.reviewer)) errors.push('video.review.reviewer is required');
-      if (!isNonEmpty(r.at)) errors.push('video.review.at is required');
-      if (r.independent !== true) errors.push('video.review.independent must be true');
-      if (r.assertionsChecked !== true) errors.push('video.review.assertionsChecked must be true');
-      if (r.readChecked !== true) errors.push('video.review.readChecked must be true; independently check the spoken read as well as subtitle text');
-      try {
-        const expected = videoDigest(ledger, project);
-        if (String(r.contentDigest || '').toLowerCase() !== expected) {
-          errors.push(`video.review.contentDigest does not match current narration/coverage/claims (expected ${expected})`);
-        }
-      } catch (e) {
-        errors.push(`video: cannot compute video digest: ${e.message}`);
-      }
-    }
-  }
-}
-
-function validateLedger(project, ledger, {video = false} = {}) {
+function validateLedger(project, ledger) {
   const errors = [];
   const summary = {
     claims: ledger.claims.length,
     sources: ledger.sources.length,
     environments: ledger.environments.length,
-    videoCues: asArray(ledger.video?.coverage).length,
-    videoSegments: asArray(ledger.video?.coverage).reduce((n, c) => n + asArray(c.segments).length, 0),
   };
   for (const [label, items] of [['claim', ledger.claims], ['source', ledger.sources], ['environment', ledger.environments]]) {
     const seen = new Set();
@@ -744,7 +612,6 @@ function validateLedger(project, ledger, {video = false} = {}) {
     }
   }
   const sourceUsage = new Map();
-  validateVideo(ledger, project, errors, {requireReview: video});
   for (const s of ledger.sources) validateSource(s, project, errors, false);
   for (const e of ledger.environments) verifyEnvironment(e, project, errors);
   for (const c of ledger.claims) validateClaim(c, ledger, project, errors, sourceUsage);
@@ -804,18 +671,8 @@ function envSummary(e) {
   return `${e.label}：${e.tool} ${e.version}；target=${e.target}；abi=${e.abi}；${e.os}/${e.arch}；network=${e.network}；dependencies=${e.dependencies}`;
 }
 
-function buildReferenceData(project, ledger, {video = false} = {}) {
-  let claimIds = new Set();
-  if (video) {
-    if (!ledger.video) fail('ledger has no video block');
-    for (const cue of asArray(ledger.video.coverage)) {
-      for (const seg of asArray(cue.segments)) {
-        if (seg.kind === 'fact') for (const cid of asArray(seg.claims)) claimIds.add(cid);
-      }
-    }
-  } else {
-    for (const c of ledger.claims) if (c.status === 'supported') claimIds.add(c.id);
-  }
+function buildReferenceData(project, ledger) {
+  const claimIds = new Set(ledger.claims.filter((c) => c.status === 'supported').map((c) => c.id));
   const usedClaims = ledger.claims.filter((c) => claimIds.has(c.id));
   const sourceIds = new Set();
   const envIds = new Set();
@@ -863,7 +720,6 @@ function buildReferenceData(project, ledger, {video = false} = {}) {
     });
   return {
     generatedFrom: '.dsh/facts.json',
-    video: Boolean(video),
     sources,
     environments,
   };
@@ -877,7 +733,6 @@ function cmdInit(project, a) {
   const file = ledgerPath(project);
   if (fs.existsSync(file) && !a.force) fail(`ledger already exists: ${file}; use --force to reset`);
   const data = defaultLedger(a.task || '');
-  if (a.video) data.video = {narration: 'src/data/narration.json', coverage: []};
   saveLedger(project, data);
   console.log(`facts: initialized ${path.relative(project, file)}`);
 }
@@ -957,7 +812,15 @@ async function cmdSource(project, a) {
   let download = null;
   if (!artifactPath) {
     if (!isNonEmpty(spec.url)) fail('source spec needs artifact path or url');
-    download = await downloadSource(spec.url, destDir, spec.id);
+    const timeoutSeconds = a.timeout !== undefined ? Number(a.timeout) : Number(spec.downloadTimeoutSeconds ?? 90);
+    const maxBytes = a['max-bytes'] !== undefined ? Number(a['max-bytes']) : Number(spec.downloadMaxBytes ?? 256 * 1024 * 1024);
+    const retries = a.retries !== undefined ? Number(a.retries) : Number(spec.downloadRetries ?? 2);
+    download = await downloadSource(spec.url, destDir, spec.id, {
+      timeoutMs: Number.isFinite(timeoutSeconds) && timeoutSeconds > 0 ? timeoutSeconds * 1000 : 90_000,
+      maxBytes: Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : 256 * 1024 * 1024,
+      retries: Number.isFinite(retries) && retries >= 0 ? retries : 2,
+      expect: spec.artifactType === 'pdf' ? 'pdf' : (spec.artifactType === 'zip' ? 'zip' : 'auto'),
+    });
     artifactPath = download.dest;
   }
   const abs = path.resolve(project, artifactPath);
@@ -1010,24 +873,18 @@ function cmdDigest(project, a) {
     printJson({claim: a.claim, contentDigest: claimDigest(ledger, String(a.claim))});
     return;
   }
-  if (a.video) {
-    printJson({video: videoDigest(ledger, project)});
-    return;
-  }
   const claims = Object.fromEntries(ledger.claims.map((c) => [c.id, claimDigest(ledger, c.id)]));
-  const out = {claims};
-  if (ledger.video) out.video = videoDigest(ledger, project);
-  printJson(out);
+  printJson({claims});
 }
 
 function cmdCheck(project, a) {
   const ledger = loadLedger(project);
-  const report = validateLedger(project, ledger, {video: Boolean(a.video)});
+  const report = validateLedger(project, ledger);
   const reportOut = {ok: report.errors.length === 0, errors: report.errors, summary: report.summary};
   if (a.json) console.log(JSON.stringify(reportOut, null, 2));
   else {
     for (const e of report.errors) console.error(`facts: ${e}`);
-    console.log(`facts: ${report.errors.length ? 'FAIL' : 'OK'} (claims ${report.summary.claims}, sources ${report.summary.sources}, environments ${report.summary.environments}, videoCues ${report.summary.videoCues}, videoSegments ${report.summary.videoSegments})`);
+    console.log(`facts: ${report.errors.length ? 'FAIL' : 'OK'} (claims ${report.summary.claims}, sources ${report.summary.sources}, environments ${report.summary.environments})`);
   }
   if (report.errors.length) process.exitCode = 1;
 }
@@ -1036,12 +893,12 @@ function cmdCite(project, a) {
   const ledger = loadLedger(project);
   const format = String(a.format || 'md').toLowerCase();
   if (!['md', 'json'].includes(format)) fail('--format must be md or json');
-  const data = buildReferenceData(project, ledger, {video: Boolean(a.video)});
+  const data = buildReferenceData(project, ledger);
   let out = '';
   if (format === 'json') out = JSON.stringify(data, null, 2) + '\n';
   else {
     const lines = ['# 引用资料', ''];
-    lines.push(`> 由 \`.dsh/facts.json\` 生成${data.video ? '（视频覆盖内的 supported claims）' : '（supported claims）'}。`, '');
+    lines.push(`> 由 \`.dsh/facts.json\` 生成（supported claims）。`, '');
     if (data.sources.length) {
       lines.push('## 来源', '');
       data.sources.forEach((s, i) => {
@@ -1100,13 +957,13 @@ async function main() {
     case '--help':
     case undefined:
       console.log(`Usage: facts.mjs <init|probe|source|claim|check|cite|digest> --project <dir> [options]
-  init   [--video] [--force]
+  init   [--force]
   probe  --spec <spec.json>
-  source --spec <spec.json>
+  source --spec <spec.json> [--timeout <seconds>] [--max-bytes <n>] [--retries <n>]
   claim  --spec <spec.json>
-  check  [--video] [--json]
-  cite   [--video] [--format md|json] [--out <file>]
-  digest [--claim <id> | --video]`);
+  check  [--json]
+  cite   [--format md|json] [--out <file>]
+  digest [--claim <id>]`);
       break;
     default:
       fail(`unknown command "${command}"`);

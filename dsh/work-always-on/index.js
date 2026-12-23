@@ -62,6 +62,10 @@ const BUILD = Object.freeze({
   pid: process.pid,
   processStartedAt: new Date(Date.now() - process.uptime() * 1000).toISOString(),
 })
+// Single source of truth: package.json name/version, no duplicated identifier.
+const PLUGIN_ID = BUILD.package && BUILD.version
+  ? `${BUILD.package}@${BUILD.version}`
+  : (BUILD.package || 'work-always-on')
 
 function errorMessage(error) {
   return error instanceof Error ? error.message : String(error)
@@ -71,7 +75,7 @@ function sessionRecord(agent, extra) {
   const header = agent.session.header
   return {
     time: new Date().toISOString(),
-    plugin: '@local/zskill-work-always-on@1.0.0',
+    plugin: PLUGIN_ID,
     sessionId: agent.id,
     sessionOrigin: header.origin ?? null,
     parentSession: header.parentSession ?? null,

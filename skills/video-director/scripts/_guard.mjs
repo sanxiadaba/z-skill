@@ -7,6 +7,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {readJson} from './_util.mjs';
+import {ffprobeBin} from './_ffmpeg.mjs';
 
 const finalStampRel = 'out/build-stamp.json';
 const renderStampRel = 'out/render-stamp.json';
@@ -97,7 +98,7 @@ export const sha256File = (file) => sha(fs.readFileSync(file));
 
 export const probeVideo = (file) => {
   const r = spawnSync(
-    'ffprobe',
+    ffprobeBin(),
     ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height,r_frame_rate,nb_frames,duration', '-show_entries', 'format=duration', '-of', 'json', file],
     {encoding: 'utf8'},
   );

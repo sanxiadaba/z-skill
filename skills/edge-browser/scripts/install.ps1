@@ -13,7 +13,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $repo 'app\cli.mjs'))) {
   throw "app\cli.mjs not found in $repo."
 }
 
-$dsh = Join-Path $env:USERPROFILE '.dsh'
+$dsh = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
 $app = Join-Path $dsh 'browser\app'
 $skill = Join-Path $dsh 'skills\edge-browser'
 $npmBin = Join-Path $env:APPDATA 'npm'
@@ -74,4 +74,4 @@ Write-Host ''
 Write-Host 'The runtime and skill follow this repository. Edits here take effect on the'
 Write-Host 'next bridge start; no reinstall is needed.'
 Write-Host ''
-Write-Host 'Profiles are created under %USERPROFILE%\.dsh\browser on first use.'
+Write-Host 'Profiles are created under DSH_HOME\browser on first use (default %USERPROFILE%\.dsh\browser).'

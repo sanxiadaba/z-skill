@@ -1,8 +1,9 @@
 {
   "fps": 30,
-  "totalFrames": 330,
+  "totalFrames": 425,
   "lines": [
-    {"id": "n01", "sec": 0, "text": "把文案放进文件夹，开始制作。", "start": 30, "dur": 90, "end": 120, "words": [{"f": 0, "d": 80, "text": "把文案放进文件夹"}], "subs": [{"text": "把文案放进文件夹，开始制作。", "start": 30, "end": 120}]},
-    {"id": "n02", "sec": 0, "text": "其余的，交给 video director。", "start": 135, "dur": 80, "end": 215, "words": [{"f": 0, "d": 70, "text": "其余的"}], "subs": [{"text": "其余的，交给 video director。", "start": 135, "end": 215}]}
+    {"id": "n01", "sec": 0, "text": "把文案放进文件夹，开始制作。", "start": 30, "dur": 90, "end": 120, "words": [{"f": 0, "d": 80, "text": "把文案放进文件夹"}], "subs": [{"text": "把文案放进文件夹，开始制作", "start": 30, "end": 120}]},
+    {"id": "n02", "sec": 0, "text": "其余的，交给 video director。", "start": 135, "dur": 80, "end": 215, "words": [{"f": 0, "d": 70, "text": "其余的"}], "subs": [{"text": "其余的，交给 video director", "start": 135, "end": 215}]},
+    {"id": "n03", "sec": 0, "text": "逐字符看 int：三个字母各司其职。", "start": 230, "dur": 90, "end": 320, "words": [{"f": 0, "d": 80, "text": "逐字符看 int"}], "subs": [{"text": "逐字符看 int：三个字母各司其职", "start": 230, "end": 320}], "explainChars": true, "codeChars": "int", "char_timeline": [{"ch": "i", "start": 0, "end": 18, "highlight": false}, {"ch": "n", "start": 18, "end": 40, "highlight": false}, {"ch": "t", "start": 40, "end": 68, "highlight": true}]}
   ]
 }

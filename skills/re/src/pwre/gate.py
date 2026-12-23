@@ -5,7 +5,6 @@
   - 闸门线索（reading）：本地判定痕迹、服务端/验签线索；都只是假设；
   - 线索（leads）：支付/付费墙字段、接口主机、探测结果；只用来决定先看哪里。
 真正的结论只能按 references/gate.md，从受保护结果的调用点/输入来源走到行为验证。
-输出里的 weight 仅是历史兼容的展示/排序字段，不参与聚合，也不表示客户端或服务端归属。
 """
 
 from __future__ import annotations
@@ -126,8 +125,8 @@ _SCAN_SKIP_SUFFIXES = {
 _ZIP_MAGIC = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 
 
-def _signal(name: str, weight: int, evidence: str) -> dict:
-    return {"name": name, "weight": int(weight), "evidence": evidence}
+def _signal(name: str, evidence: str) -> dict:
+    return {"name": name, "evidence": evidence}
 
 
 def _matched(blob: str, markers: tuple[str, ...]) -> list[str]:
@@ -257,7 +256,6 @@ def _apk_signals(path: Path) -> list[dict]:
         detail = "、".join(f"{lib}（{label}）" for lib, label in packed[:4])
         signals.append(_signal(
             "packer",
-            3,
             f"命中加固/壳：{detail}；这是改动客户端的前置障碍（可改性），"
             "不能证明结果由服务端计算",
         ))
@@ -279,7 +277,6 @@ def _apk_signals(path: Path) -> list[dict]:
         detail = "；".join(f"{label}（{hit}）：{why}" for label, hit, why in frameworks)
         signals.append(_signal(
             "framework",
-            -2,
             f"命中可改框架：{detail}。逻辑/资源随包下发，客户端有落点；"
             "有落点不等于闸门就在本地",
         ))
@@ -288,7 +285,6 @@ def _apk_signals(path: Path) -> list[dict]:
     if integrity:
         signals.append(_signal(
             "local_integrity",
-            2,
             f"命中本地完整性/签名校验串：{_found_text(integrity)}；改包可能被客户端自己发现"
             "（signatures 也可能只是权限声明，需结合调用点确认）；"
             "这是补丁的前置障碍，不决定权限归属",
@@ -298,7 +294,6 @@ def _apk_signals(path: Path) -> list[dict]:
     if paywall:
         signals.append(_signal(
             "paywall_model",
-            0,
             f"命中付费墙/会员模型字段：{_found_text(paywall)}；只是线索——"
             "这些字段可能是服务端响应的镜像，也可能是本地判定，要到调用点确认",
         ))
@@ -307,7 +302,6 @@ def _apk_signals(path: Path) -> list[dict]:
     if payment:
         signals.append(_signal(
             "payment_surface",
-            0,
             f"命中支付/订单串：{_found_text(payment)}；只能说明存在交易链路，"
             "不能说明权限闸门在服务端，也不决定权益由谁计算",
         ))
@@ -316,7 +310,6 @@ def _apk_signals(path: Path) -> list[dict]:
     if hosts:
         signals.append(_signal(
             "api_hosts",
-            0,
             f"明文 API 主机（去重，最多 10 个）：{', '.join(hosts)}；下一步优先 probe 这些主机",
         ))
     return signals
@@ -340,7 +333,6 @@ def _binary_signals(path: Path) -> list[dict]:
     if has_key and verify_hits:
         signals.append(_signal(
             "signed_license_check",
-            3,
             "有硬编码公钥且命中验签函数（"
             f"{_found_text(verify_hits)}）：说明存在离线验签链路；授权结果由谁消费、落在哪一层，"
             "还要追到调用点",
@@ -348,19 +340,16 @@ def _binary_signals(path: Path) -> list[dict]:
     elif has_key:
         signals.append(_signal(
             "hardcoded_public_key",
-            1,
             "有硬编码公钥/证书串，但没找到明确验签函数名（可能内联或间接调用）：需跟到调用点",
         ))
     elif verify_hits:
         signals.append(_signal(
             "license_verifier",
-            2,
             f"命中授权/验签函数串：{_found_text(verify_hits)}；只是授权链路线索，结果落点需追",
         ))
     elif license_hits:
         signals.append(_signal(
             "license_strings",
-            1,
             f"命中授权/许可痕迹：{_found_text(license_hits)}；可能联网校验，也可能只是本地判断",
         ))
 
@@ -371,7 +360,6 @@ def _binary_signals(path: Path) -> list[dict]:
         weak_local = len(local_hits) < 2
         signals.append(_signal(
             "local_flag_hint" if weak_local else "local_flag_check",
-            -1 if weak_local else -3,
             f"命中本地授权标志位比较痕迹：{_found_text(local_hits)}；"
             + ("只有一处，可能是无关字符串，需要 xref/反编译确认"
                if weak_local
@@ -383,7 +371,6 @@ def _binary_signals(path: Path) -> list[dict]:
     if has_key and verify_hits and local_hits and not weak_local:
         signals.append(_signal(
             "flag_overrides_signature",
-            -2,
             "既有验签又有本地标志位：可能同链、也可能独立；必须追验签结果的落点与被谁消费，"
             "不能仅据此判定可绕过",
         ))
@@ -394,7 +381,6 @@ def _probe_signals(status: int | None, content_type: str, body: bytes) -> list[d
     if status in (401, 403):
         return [_signal(
             "probe_auth_required",
-            2,
             f"HTTP {status}：接口需要鉴权；只能说明该接口有身份/权限校验，授权判定位置仍需追",
         )]
 
@@ -417,7 +403,6 @@ def _probe_signals(status: int | None, content_type: str, body: bytes) -> list[d
     if encrypted_hits:
         return [_signal(
             "probe_encrypted_envelope",
-            3,
             "响应是 JSON 且像加密信封：命中 " + "、".join(encrypted_hits)
             + "；内容不是直接可读；加密本身不说明本地没有判定",
         )]
@@ -427,7 +412,6 @@ def _probe_signals(status: int | None, content_type: str, body: bytes) -> list[d
         if list_keys:
             return [_signal(
                 "probe_plaintext_json",
-                -2,
                 "响应是明文 JSON，含 " + "/".join(list_keys)
                 + " 列表：内容可直接读；权益字段是否服务端下发、闸门在哪里仍需确认",
             )]
@@ -435,13 +419,11 @@ def _probe_signals(status: int | None, content_type: str, body: bytes) -> list[d
     if is_json:
         return [_signal(
             "probe_json_no_verdict",
-            0,
             "响应是 JSON，但既没有加密信封特征，也没有 items/data 列表，证据不足",
         )]
     return [_signal(
         "probe_non_json",
-        0,
-        f"响应 Content-Type={content_type or '未知'}，不是 JSON，未按接口语义加分",
+        f"响应 Content-Type={content_type or '未知'}，不是 JSON，仅作线索，不据此定性",
     )]
 
 
@@ -451,8 +433,7 @@ def _safe_probe_signals(status: int | None, content_type: str, body: bytes) -> l
     except Exception as exc:  # 解析异常也不能把 gate 拖崩
         return [_signal(
             "probe_parse_error",
-            0,
-            f"响应解析失败（{type(exc).__name__}: {exc}）：未加分，仅保留静态线索",
+            f"响应解析失败（{type(exc).__name__}: {exc}）：仅保留静态线索",
         )]
 
 
@@ -473,7 +454,6 @@ def _probe(url: str, timeout: float) -> dict:
         "bytes": 0,
         "note": "",
         "signals": [],
-        "weight": 0,
     }
     try:
         request = urlrequest.Request(url, headers={"Accept": _PROBE_ACCEPT}, method="GET")
@@ -503,13 +483,11 @@ def _probe(url: str, timeout: float) -> dict:
         result["signals"] = _safe_probe_signals(exc.code, result["content_type"], body)
     except Exception as exc:  # 探测失败绝不能把整个 gate 拖崩
         result["error"] = f"{type(exc).__name__}: {exc}"
-        result["note"] = "请求没发出去或没收到响应，未加分；只探这一次，不重试"
+        result["note"] = "请求没发出去或没收到响应；只探这一次，不重试"
         result["signals"] = [_signal(
             "probe_unreachable",
-            0,
-            f"探测失败（{result['error']}）：未加分，仅保留静态线索",
+            f"探测失败（{result['error']}）：仅保留静态线索",
         )]
-    result["weight"] = sum(item["weight"] for item in result["signals"])
     return result
 
 
@@ -583,5 +561,5 @@ def gate(path: Path, probe_url: str | None = None, timeout: float = 8.0) -> dict
         "reading": reading,
         "next_steps": _next_steps(patchability, reading, probe),
         "caveat": "静态线索只用于分诊；结论必须来自调用点/数据来源与行为验证；"
-                  "weight 仅为历史兼容展示，不参与判定",
+                  "信号只作线索，不参与定性",
     }

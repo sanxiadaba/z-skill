@@ -1,4 +1,4 @@
-"""R-01 设备层单测：不发真下载、不启真模拟器，全部走假 SDK 树 + 假 _run。"""
+"""设备层单测：不发真下载、不启真模拟器，全部走假 SDK 树 + 假 _run。"""
 
 import argparse
 import subprocess

@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "OpenDesign failover",
-    "description": "Automatically switches to a backup OpenDesign API key when the active account runs out of quota and retries the request in the same turn."
+    "title": "Model failover",
+    "description": "Rotates the active credential through a configured source-key pool on quota or credential failures, then continues on a configured fallback route. Provider, model and credential references are supplied by configuration."
   }
 }

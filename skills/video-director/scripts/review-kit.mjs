@@ -3,13 +3,18 @@
 //   node scripts/review-kit.mjs --project <dir> [--out out/acc]
 //        [--interval 90] [--stills 790,4050,...]
 // Only 成片.mp4 is accepted; previews and stale generations are rejected.
-// Writes contact sheets, full-res stills, timecode.md and words.md.
+// Writes contact sheets, per-shot motion strips, full-res stills, timecode.md,
+// words.md and motion.md. Subagent reviewers cannot play the MP4, so the motion
+// strips (entry/cut window + evenly sampled interior frames per storyboard shot)
+// are the evidence for rhythm, animation and transitions.
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {parseArgs, readJson, resolveProject} from './_util.mjs';
 import {verifyFreshness} from './_guard.mjs';
+import {buildMotionPlan, renderMotionPlanMarkdown} from './_motion.mjs';
+import {ffmpegBin} from './_ffmpeg.mjs';
 
 const a = parseArgs();
 const project = resolveProject(a);
@@ -39,16 +44,30 @@ if (stale.length) {
 const outDir = path.resolve(project, a.out || 'out/acc');
 fs.mkdirSync(outDir, {recursive: true});
 for (const name of fs.readdirSync(outDir)) {
-  if (/^(f_\d+\.png|still_\d+\.png|sheet(?:_\d+)?\.png|timecode\.md|words\.md)$/.test(name)) {
+  if (/^(f_\d+\.png|still_\d+\.png|sheet(?:_\d+)?\.png|motion(?:_[A-Za-z0-9_-]+)?\.png|m_[A-Za-z0-9_-]+_\d+\.png|timecode\.md|words\.md|motion\.md)$/.test(name)) {
     fs.rmSync(path.join(outDir, name));
   }
 }
-// Keep the packet within ~8 images by default: 3 sheets (48 frames) + at most
-// 5 stills. Explicit --interval/--stills wins for a dense review.
+// Keep the global packet compact: 3 sheets (48 frames) + at most 5 stills.
+// Motion strips are separate, one per storyboard shot (or sec for legacy projects).
 const interval = a.interval ? Math.max(1, Math.floor(Number(a.interval))) : Math.max(1, Math.ceil(total / 48));
 const pad = (n) => String(n).padStart(4, '0');
 const ff = (args) => {
-  const r = spawnSync('ffmpeg', ['-v', 'error', '-y', ...args], {cwd: project, stdio: 'inherit'});
+  const r = spawnSync(ffmpegBin(), ['-v', 'error', '-y', ...args], {cwd: project, stdio: 'inherit'});
+  if (r.status !== 0) process.exit(r.status ?? 1);
+};
+const sheetPy = path.join(path.dirname(fileURLToPath(import.meta.url)), 'sheet.py');
+const pythonCmd = () => {
+  const candidates = process.platform === 'win32' ? ['py', 'python'] : ['python3', 'python'];
+  for (const cmd of candidates) {
+    const r = spawnSync(cmd, ['--version'], {encoding: 'utf8', timeout: 8000});
+    if (r.status === 0) return cmd;
+  }
+  return candidates[0];
+};
+const PY = pythonCmd();
+const runPy = (args) => {
+  const r = spawnSync(PY, [...(PY === 'py' ? ['-3'] : []), ...args], {cwd: project, stdio: 'inherit'});
   if (r.status !== 0) process.exit(r.status ?? 1);
 };
 
@@ -62,13 +81,29 @@ for (const n of frames) {
   ff(['-ss', (n / fps).toFixed(4), '-i', video, '-frames:v', '1', '-vf', 'scale=960:540', file]);
   frameFiles.push(file);
 }
-const sheetPy = path.join(path.dirname(fileURLToPath(import.meta.url)), 'sheet.py');
-const runPy = (args) => {
-  let r = spawnSync('python', args, {cwd: project, stdio: 'inherit'});
-  if (r.error && r.error.code === 'ENOENT') r = spawnSync('py', ['-3', ...args], {cwd: project, stdio: 'inherit'});
-  if (r.status !== 0) process.exit(r.status ?? 1);
-};
 runPy([sheetPy, path.join(outDir, 'sheet.png'), '4', '16', ...frameFiles]);
+
+// ---- per-shot motion strips ------------------------------------------------
+let storyboard;
+if (fs.existsSync(path.join(project, 'lab/storyboard.json'))) {
+  try {
+    storyboard = readJson(path.join(project, 'lab/storyboard.json'));
+  } catch (e) {
+    console.warn(`review-kit: lab/storyboard.json unreadable (${e.message}); fallback to sec groups`);
+  }
+}
+const plan = buildMotionPlan(tl, storyboard, {fps});
+for (const group of plan.groups) {
+  const safeId = String(group.id).replace(/[^A-Za-z0-9_-]+/g, '_') || 'group';
+  const files = [];
+  for (const n of group.frames) {
+    const file = path.join(outDir, `m_${safeId}_${pad(n)}.png`);
+    ff(['-ss', (n / fps).toFixed(4), '-i', video, '-frames:v', '1', '-vf', 'scale=960:540', file]);
+    files.push(file);
+  }
+  runPy([sheetPy, path.join(outDir, `motion_${safeId}.png`), '4', '16', ...files]);
+  for (const f of files) fs.rmSync(f, {force: true});
+}
 
 // ---- still frames ----------------------------------------------------------
 let stills;
@@ -105,19 +140,21 @@ const lines = [];
 lines.push('# 验收材料：成片时间码', '');
 lines.push(`- 视频：\`${path.basename(video)}\`（${sec(total)} s，${fps} fps，${total} 帧）`);
 const audioReport = path.join(project, 'out/audio-report.json');
+let audioLine = '- 音频：未生成 `out/audio-report.json`（先跑 build/mix）';
 if (fs.existsSync(audioReport)) {
   try {
     const r = JSON.parse(fs.readFileSync(audioReport, 'utf8'));
-    lines.push(`- 音频（构建客观项，审查者听不到）：${Number(r.lufs).toFixed(1)} LUFS，真峰值 ${Number(r.truePeakDb).toFixed(1)} dBFS，削波 ${r.clippedSamples}，${r.sfxEvents} 个音效，BGM=${r.bgm}`);
+    audioLine = `- 音频（构建客观项，审查者听不到）：${Number(r.lufs).toFixed(1)} LUFS，真峰值 ${Number(r.truePeakDb).toFixed(1)} dBFS，削波 ${r.clippedSamples}，${r.sfxEvents} 个音效，BGM=${r.bgm}`;
   } catch {
-    lines.push('- 音频：`out/audio-report.json` 无法解析');
+    audioLine = '- 音频：`out/audio-report.json` 无法解析';
   }
-} else {
-  lines.push('- 音频：未生成 `out/audio-report.json`（先跑 build/mix）');
 }
-lines.push(`- 抽帧拼图：\`sheet*.png\`（自第 ${start} 帧起每 ${interval} 帧一帧；看布局/遮挡。每 ${(interval / fps).toFixed(2)} 秒一帧，不能用来判断毫秒级音画同步）`);
+lines.push(audioLine);
+lines.push(`- 抽帧拼图：\`sheet*.png\`（自第 ${start} 帧起每 ${interval} 帧一帧；看整体布局/遮挡。每 ${(interval / fps).toFixed(2)} 秒一帧，不能用来判断毫秒级音画同步）`);
+lines.push(`- 运动条带：\`motion_*.png\` + \`motion.md\`（按 ${plan.usedStoryboard ? 'storyboard 逐镜' : 'sec 回退'} 分组，含切点窗口与镜内抽样；检查节奏/动效/转场/hold，不是连续播放）`);
 lines.push(`- 关键帧原图：\`still_*.png\`（${stills.join(', ')}；看文字/字幕）`);
 lines.push('- 字幕：`字幕.srt`；词级时间见 `words.md`（判断音画对齐用词级时间）');
+lines.push('- 设计材料：`lab/storyboard.json`；审查方法：`references/director.md`、video-shotcraft `references/aesthetic-rules.md` / `final-review.md`');
 lines.push('', '| 句 | 起帧 | 起(秒) | 止帧 | 止(秒) | 字幕 |', '|---|---|---|---|---|---|');
 for (const l of tl.lines) {
   lines.push(`| ${l.id} | ${l.start} | ${sec(l.start)} | ${l.end} | ${sec(l.end)} | ${String(l.text).replace(/\|/g, '/')} |`);
@@ -133,4 +170,10 @@ for (const l of tl.lines) {
 }
 fs.writeFileSync(path.join(outDir, 'words.md'), wl.join('\n') + '\n', 'utf8');
 
-console.log(`review-kit: ${frames.length} frames, ${stills.length} stills -> ${path.relative(project, outDir)}`);
+const motionMd = renderMotionPlanMarkdown(
+  {...plan, warnings: [...plan.warnings, ...(storyboard ? [] : ['lab/storyboard.json 未找到'])]},
+  {videoName: path.basename(video)},
+);
+fs.writeFileSync(path.join(outDir, 'motion.md'), motionMd, 'utf8');
+
+console.log(`review-kit: ${frames.length} frames, ${plan.groups.length} motion strip(s), ${stills.length} stills -> ${path.relative(project, outDir)}`);

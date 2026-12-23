@@ -7,10 +7,11 @@
 // run --strict" step. A failed gate exits non-zero and never prints "done".
 import fs from 'node:fs';
 import path from 'node:path';
+import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {parseArgs, readJson, resolveProject, run} from './_util.mjs';
 import {writeRenderStamp} from './_guard.mjs';
-import {hasLedger, workFactsScript} from './_facts.mjs';
+import {hasLedger, hasVideoFacts} from './_facts.mjs';
 
 const a = parseArgs();
 const project = resolveProject(a);
@@ -32,7 +33,16 @@ const step = (name, fn) => {
   fn();
   console.log(`[ok] ${name} (${((Date.now() - t) / 1000).toFixed(1)}s)`);
 };
-const py = (name) => run('python', [path.join(S, name), '--project', project], project);
+const pythonCmd = () => {
+  const candidates = process.platform === 'win32' ? ['py', 'python'] : ['python3', 'python'];
+  for (const cmd of candidates) {
+    const r = spawnSync(cmd, ['--version'], {encoding: 'utf8', timeout: 8000});
+    if (r.status === 0) return cmd;
+  }
+  return candidates[0];
+};
+const PY = pythonCmd();
+const py = (name) => run(PY, [...(PY === 'py' ? ['-3'] : []), path.join(S, name), '--project', project], project);
 const node = (name, args = []) => run(process.execPath, [path.join(S, name), ...args], project);
 
 step('references', () => {
@@ -40,8 +50,8 @@ step('references', () => {
     node('references.mjs', ['--project', project]);
   } else if (refsSeconds > 0) {
     console.error(
-      'build: project.json referencesSeconds > 0 requires .dsh/facts.json; ' +
-        'run new.mjs or "facts init --video" and fill claims/sources/environments/coverage',
+      'build: project.json referencesSeconds > 0 requires .dsh/facts.json and .dsh/video-facts.json; ' +
+        'run new.mjs and fill claims/sources/environments/coverage',
     );
     process.exit(1);
   } else {
@@ -54,16 +64,16 @@ if (!preview) {
   step('facts-preflight', () => {
     if (!ledgerPresent) {
       console.error(
-        'build: final delivery requires .dsh/facts.json (claims/sources/environments/coverage/video.review); ' +
-          'run new.mjs or "facts init --video" and fill it per skills/work/references/facts.md',
+        'build: final delivery requires .dsh/facts.json and .dsh/video-facts.json (claims/sources/environments/coverage/review); ' +
+          'run new.mjs and fill them per skills/work/references/facts.md and references/narration.md',
       );
       process.exit(1);
     }
-    if (!fs.existsSync(workFactsScript)) {
-      console.error(`build: work facts tool not found: ${workFactsScript}`);
+    if (!hasVideoFacts(project)) {
+      console.error('build: final delivery requires .dsh/video-facts.json (run new.mjs or video-facts init)');
       process.exit(1);
     }
-    run(process.execPath, [workFactsScript, 'check', '--video', '--project', project], project);
+    run(process.execPath, [path.join(S, 'video-facts.mjs'), 'check', '--strict', '--project', project], project);
     node('references.mjs', ['--project', project, '--check']);
   });
 }
@@ -84,8 +94,9 @@ const renderArgs = [
   'Main',
   relVideo,
   '--muted',
-  '--log=error',
-  ...(preview ? ['--scale=0.5', '--image-format=jpeg', '--crf=28'] : ['--image-format=png', '--color-space=bt709', '--pixel-format=yuv420p', '--crf=16']),
+  ...(preview
+    ? ['--scale=0.5', '--image-format=jpeg', '--jpeg-quality=80', '--crf=28']
+    : ['--image-format=jpeg', '--jpeg-quality=95', '--color-space=bt709', '--pixel-format=yuv420p', '--crf=16']),
 ];
 step('render', () => run('npx', renderArgs, project));
 if (!preview) step('render-stamp', () => { writeRenderStamp(project, relVideo); });

@@ -861,7 +861,12 @@ export class PageSession {
     let last = null;
     for (;;) {
       const remaining = Math.max(50, deadline - Date.now());
-      last = await this.#checkTarget(target, { state, allowCovered, frame }, Math.min(remaining, 8000));
+      // Do not let the actionability deadline shrink the per-probe CDP
+      // timeout below a usable floor: a slow but healthy evaluate would
+      // otherwise fail with a bare timeout instead of the real state
+      // (e.g. "covered") on the final iteration.
+      const probeTimeout = Math.min(Math.max(remaining, 1000), 8000);
+      last = await this.#checkTarget(target, { state, allowCovered, frame }, probeTimeout);
       if (last?.status === 'ok') return last.info;
       if (Date.now() >= deadline) break;
       await sleep(Math.min(100, Math.max(20, deadline - Date.now())));
@@ -1255,7 +1260,18 @@ export class PageSession {
             for (let y = 0; y < fullHeight; y += segmentHeight) {
               await this.evaluate(`window.scrollTo(0, ${y})`, { awaitPromise: false });
               await sleep(80);
-              const shot = await this.cdp.send('Page.captureScreenshot', { format: 'png', fromSurface: true }, { timeout: 20000 });
+              let shot;
+              for (let attempt = 0; ; attempt += 1) {
+                try {
+                  shot = await this.cdp.send('Page.captureScreenshot', { format: 'png', fromSurface: true }, { timeout: 20000 });
+                  break;
+                } catch (error) {
+                  // Headless Edge occasionally stalls one viewport segment;
+                  // retry once before failing the stitched screenshot.
+                  if (attempt >= 1 || error?.code !== 'TIMEOUT') throw error;
+                  await sleep(250);
+                }
+              }
               segments.push(Buffer.from(shot.data, 'base64'));
             }
           } finally {

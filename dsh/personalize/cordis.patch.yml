@@ -1,161 +1,29 @@
-# Z-SKILL personalization baseline (source: dsh-personalize HEAD 38661c0).
-# Profile overrides (when present) still win at runtime; this bundle is not
-# claimed to be the single source while user pins exist.
-# 2026-12-19 recovery note: the old desktop profile was lost; the user then
-# supplied OPENDESIGN_API_KEY. The restored default is therefore
-# opendesign/deepseek-v4.1-flash-1214 at high reasoning. DEEPSEEK_API_KEY
-# remains configured as a working fallback route. The hy4/minimax credential
-# refs are still absent; never promote an unavailable route to the default.
-# Secrets are NOT stored here: apiKeyEnv names credential refs resolved from
-# ~/.dsh/.credentials.yaml at request time.
-
-- id: ui-chat
-  name: '@deepseek-ai/dsh-client-ui-chat'
-  config:
-    transcriptView: standard
-    performanceUsage: detailed
-
-- id: ui-settings
-  name: '@deepseek-ai/dsh-client-ui-settings'
-  config:
-    enabled: true
-
-- id: ui-cua
-  name: '@deepseek-ai/dsh-cua'
-  config:
-    enabled: false
-
-- id: ui-settings-account
-  name: '@deepseek-ai/dsh-client-ui-settings-account'
-  config:
-    version: 1
-    step: done
-    usage: detailed
-    developerTools: true
-    purpose: null
-    process: standard
-    completion: api-key
-
-- id: permission
-  name: '@deepseek-ai/dsh-permission-presets'
-  config:
-    presets:
-      read-only:
-        sandbox: read-only
-        approval: ask
-      workspace-write:
-        sandbox: workspace-write
-        approval: ask
-      danger-full-access:
-        sandbox: danger-full-access
-        approval: never
-    defaultPreset: danger-full-access
-
-- id: llm-pi-ai
-  name: '@deepseek-ai/dsh-llm-pi-ai'
-  config:
-    providers:
-      hy4-flash:
-        displayName: hy4-flash
-        apiKeyEnv: HY4_FLASH_API_KEY
-        api: anthropic-messages
-        baseURL: https://tokenhub.tencentmaas.com
-        models:
-          - id: hy4-flash
-            name: Hy4 flash
-            contextWindow: 1024000
-            maxTokens: 64000
-            input:
-              - text
-              - image
-            reasoningEfforts:
-              off: null
-              low: low
-              medium: medium
-              high: high
-      minimax:
-        displayName: MiniMax M4
-        apiKeyEnv: MINIMAX_M4_API_KEY
-        api: anthropic-messages
-        baseURL: https://api.minimax.cn/anthropic
-        models:
-          - id: MiniMax-M4
-            name: MiniMax M4
-            contextWindow: 1000000
-            maxTokens: 131072
-            input:
-              - text
-              - image
-            reasoningEfforts:
-              low: low
-              medium: medium
-              high: high
-              xhigh: xhigh
-              max: max
-            compat:
-              forceAdaptiveThinking: true
-      opendesign:
-        displayName: OpenDesign AMR
-        apiKeyEnv: OPENDESIGN_API_KEY
-        api: openai-completions
-        baseURL: https://amr-link.open-design.ai/v1
-        reasoning: high
-        models:
-          - id: deepseek-v4.1-flash-1214
-            name: DeepSeek V4.1 Flash 1214
-            contextWindow: 400000
-            maxTokens: 128000
-            input:
-              - text
-              - image
-            reasoningEfforts:
-              off: 'none'
-              low: low
-              medium: medium
-              high: high
-              xhigh: xhigh
-              max: max
-            compat: {}
-          - id: minimax-m4
-            name: MINIMAX-M4
-            contextWindow: 400000
-            maxTokens: 128000
-            input:
-              - text
-              - image
-            reasoningEfforts:
-              low: low
-              medium: medium
-              high: high
-              xhigh: xhigh
-              max: max
-            compat: {}
-
-- id: session-log-deepseek
-  name: '@deepseek-ai/dsh-session-log-deepseek'
-  config:
-    enabled: false
-
-- id: agent-default-model
-  name: '@deepseek-ai/dsh-agent-default-model'
-  config:
-    provider: opendesign
-    model: deepseek-v4.1-flash-1214
-    reasoningEffort: high
-
-- id: subagent-model-selection-settings
-  name: '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
-  config:
-    enabled: true
-    allowedModels:
-      - provider: deepseek-official
-        model: deepseek-flash
-      - provider: opendesign
-        model: deepseek-v4.1-flash-1214
-      - provider: opendesign
-        model: minimax-m4
-      - provider: hy4-flash
-        model: hy4-flash
+# Z-SKILL personalize — generic failover template.
+#
+# This patch inserts only the failover plugin. It deliberately contains no
+# provider names, model names, URLs, or credential values: those are supplied
+# by your own DSH profile and by the ZSKILL_FAILOVER_* environment variables
+# read by failover.js. See README.md for configuration.
+#
+# Example of a provider row you may add to your own profile (placeholders —
+# replace them with your own values):
+#
+#   - id: llm-pi-ai
+#     name: '<your-llm-provider-plugin>'
+#     config:
+#       providers:
+#         <your-provider>:
+#           displayName: <your-provider>
+#           apiKeyEnv: <YOUR_ACTIVE_KEY_REF>
+#           api: <your-api>
+#           baseURL: <your-provider-url>
+#           reasoning: high
+#           models:
+#             - id: <your-model>
+#               name: <your-model>
+#               contextWindow: <your-context-window>
+#               maxTokens: <your-max-tokens>
+#               input: [text]
 
 - insert:
     - id: zskill-failover

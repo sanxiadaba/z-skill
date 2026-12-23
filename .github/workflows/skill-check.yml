@@ -11,8 +11,6 @@ on:
       - 'install.ps1'
       - 'uninstall.ps1'
       - 'README.md'
-      - 'THIRD_PARTY_NOTICES.md'
-      - 'COMPARISON.md'
       - '.github/workflows/skill-check.yml'
   pull_request:
     paths:
@@ -24,8 +22,6 @@ on:
       - 'install.ps1'
       - 'uninstall.ps1'
       - 'README.md'
-      - 'THIRD_PARTY_NOTICES.md'
-      - 'COMPARISON.md'
       - '.github/workflows/skill-check.yml'
 
 permissions:
@@ -48,12 +44,62 @@ jobs:
       - name: Work contract tests
         shell: pwsh
         run: node .\skills\work\tests\contract.test.mjs
+      - name: Work network tests
+        shell: pwsh
+        run: node .\skills\work\tests\network.test.mjs
+      - name: Work context tests
+        shell: pwsh
+        run: node .\skills\work\tests\context.test.mjs
       - name: Work injection tests
         shell: pwsh
         run: node .\dsh\work-always-on\test\index.test.mjs
       - name: Gate tests
         shell: pwsh
         run: node .\dsh\work-always-on\test\gate.test.mjs
+      - name: Personalize failover tests
+        shell: pwsh
+        run: node .\dsh\personalize\test\failover.test.mjs
+      - name: Video-director tests
+        shell: pwsh
+        run: |
+          node .\skills\video-director\tests\speak.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          node .\skills\video-director\tests\review.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          node .\skills\video-director\tests\shotcraft.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          node .\skills\video-director\tests\tools.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          node .\skills\video-director\tests\citations.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          node .\skills\video-director\tests\publish.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          node .\skills\video-director\tests\proxy.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -m pip install pillow
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          node .\skills\video-director\tests\frame-verify.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          node .\skills\video-director\tests\ffmpeg.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          node .\skills\video-director\tests\ffmpeg-guard.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: re tool tests
+        shell: pwsh
+        working-directory: skills/re
+        run: |
+          python -m py_compile src\pwre\engines.py tests\test_tools.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -m unittest tests.test_tools
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Audio assembly tests
+        shell: pwsh
+        working-directory: skills/video-director
+        run: |
+          python -m py_compile scripts\tts.py scripts\timeline.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -m unittest tests.test_tts
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Video-director static regression
         shell: pwsh
         run: |
@@ -64,6 +110,10 @@ jobs:
           }
           Get-ChildItem .\skills\video-director\scripts -Filter *.py | ForEach-Object {
             python -m py_compile $_.FullName
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
+          }
+          Get-ChildItem .\skills\work\scripts -Filter *.mjs | ForEach-Object {
+            node --check $_.FullName
             if ($LASTEXITCODE -ne 0) { $failed = $true }
           }
           if ($failed) { exit 1 }

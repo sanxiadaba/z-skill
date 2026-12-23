@@ -1,102 +1,41 @@
 # zskill-personalize
 
-DSH personalization baseline carried into Z-SKILL from the user's old
-`dsh-personalize` repository at HEAD
-`38661c0bc3bb322e73009e82a349ff0dfddb1dfd` (source copied without `.git` or
-real credentials). The old repository is kept untouched.
+通用的凭据池自动切换插件（bundle 名 `@local/zskill-personalize`）。当某个 provider 请求因配额/凭据失败时，在源密钥池内轮换活动指针并同轮重试；池耗尽后切换到配置的后备路由。所有 provider、模型、凭据引用都来自配置，本库不含任何具体账号或模型。
 
-## Current baseline (2026-12-19, updated after P24)
+## 配置
 
-Per the user's P23 report, the old desktop profile and its credentials were
-deleted by the assistant and are permanently unrecoverable. The reset was
-confirmed on disk; the cause was not independently adjudicated here. After
-P23 the bundle kept a safe `deepseek-official / deepseek-flash` fallback
-default because `OPENDESIGN_API_KEY` was missing.
+插件在 `apply()` 时读取以下环境变量：
 
-The user then supplied the OPENDESIGN API key and base URL
-`https://amr-link.open-design.ai/v1` (P24). The key is stored only in the
-local DSH credential file under the reference `OPENDESIGN_API_KEY`; it is not
-in this repository. With that credential restored, the baseline is:
+| 变量 | 含义 |
+|---|---|
+| `ZSKILL_FAILOVER_PROVIDER` | 要监听的 provider 名称（未设置则插件空转） |
+| `ZSKILL_FAILOVER_ACTIVE_REF` | 活动指针的凭据引用名 |
+| `ZSKILL_FAILOVER_SOURCE_KEYS` | 源密钥引用名，逗号分隔、按轮换顺序 |
+| `ZSKILL_FAILOVER_TRIGGER_CODES` | 可选，覆盖默认触发码（quota/auth/…） |
+| `ZSKILL_FAILOVER_FALLBACK` | JSON：`{"provider":"…","model":"…","reasoningEffort":"high"}` |
 
-- default model: `opendesign / deepseek-v4.1-flash-1214`, reasoningEffort
-  `high`;
-- `opendesign` (OpenAI-completions, `https://amr-link.open-design.ai/v1`)
-  serves two text+image models, both contextWindow `400000`, maxTokens
-  `128000`, provider-level `reasoning: high`:
-  - API id `deepseek-v4.1-flash-1214` ("DeepSeek V4.1 Flash 1214")
-  - API id `minimax-m4` ("MINIMAX-M4")
-- subagent selection allows the two OpenDesign models, plus
-  `deepseek-official/deepseek-flash` and `hy4-flash/hy4-flash`;
-- CUA is off (`ui-cua.enabled: false`), permission default is
-  `danger-full-access`, `session-log-deepseek.enabled` is false;
-- UI rows `ui-chat`, `ui-settings`, `ui-settings-account` keep the previous
-  personalization values (profile overrides, if present, still win);
-- `zskill-failover` rotates the OpenDesign account key pool and falls back to
-  `hy4-flash` with high reasoning. It is active on the default OpenDesign
-  route; the fallback still requires `HY4_FLASH_API_KEY` (not present).
+示例：
 
-Verified on 2026-12-19 against DSH 0.3.0-rc.4 with an isolated new headless
-session: default session resolved `opendesign / deepseek-v4.1-flash-1214 /
-reasoningEffort high` and returned successfully; a temporary model override to
-`opendesign / minimax-m4 / high` also returned successfully. The credential
-store copy (with the credentials service enabled) resolved `OPENDESIGN_API_KEY`
-without an ambient env key. The gateway `/models` response listed both model
-ids (it did not include modality details); DSH config declares
-`input: [text, image]` as requested. The old
-`512000/128000/high` values in the standalone repo remain history, not shipped
-here. The old five desktop override rows themselves are still lost and were
-not recreated.
+```sh
+export ZSKILL_FAILOVER_PROVIDER=my-provider
+export ZSKILL_FAILOVER_ACTIVE_REF=ACTIVE_KEY
+export ZSKILL_FAILOVER_SOURCE_KEYS=SOURCE_KEY_A,SOURCE_KEY_B,SOURCE_KEY_C
+export ZSKILL_FAILOVER_FALLBACK='{"provider":"my-provider","model":"backup-model","reasoningEffort":"high"}'
+```
 
-## Identity and composition
+凭据引用名写入 `~/.dsh/.credentials.yaml`（仓库内 `credentials.example.yaml` 只是名字模板，无密钥值）。
 
-- Package: `@local/zskill-personalize`, version `1.0.0`, installed with
-  DSH's native `plugin_manager install_bundle` (or Settings/Plugins).
-- It is a baseline, not a single source of truth while user profile override
-  rows exist. Read effective values with `configEditor.configuration()` and
-  compare inherited/override/inserted; never delete user overrides to make the
-  repo look like one source.
-- The failover row id is `zskill-failover` (the old bundle used
-  `opendesign-failover`; old bundle was not present after the reset, so there
-  is no overlap/double failover id in the rebuilt profile).
-- `engines.dsh` accepts the running rc.4 release. Verified on DSH
-  `0.3.0-rc.4` after the reset; future DSH versions are unverified. Before an
-  upgrade read the installed upgrade guide for `dsh-llm-pi-ai`,
-  `dsh-agent-default-model`, `model-selection-settings`, `dsh-cua`,
-  `agent/request-error`, and the credentials seam.
+## 机制
 
-## Secrets / credentials
+- 触发：配额/凭据类错误码或 HTTP 402。
+- 轮换：写活动指针到下一个未试用源密钥，同轮重试；缺指针从第一个源开始。
+- 兜底：全部源耗尽后选后备路由，待当前轮空闲后排队空重试消息，下一轮在后备路由继续。
+- 每个 agent 独立记账，新轮重置；日志不记录密钥值。
 
-Only credential reference names are stored. Actual values live in
-`~/.dsh/.credentials.yaml` (or DSH's credential service) and are never copied
-here. Required refs are listed in `credentials.example.yaml`:
-`DEEPSEEK_API_KEY`, `HY4_FLASH_API_KEY`, `APIZH_API_KEY`,
-`MINIMAX_M4_API_KEY`, `OPENDESIGN_API_KEY` (active pointer),
-`OPENDESIGN_KEY_A`, `OPENDESIGN_KEY_B`, `OPENDESIGN_KEY_C`.
-After P24 the local file has `DEEPSEEK_API_KEY` and `OPENDESIGN_API_KEY`; the
-OpenDesign three-account rotation and HY4/minimax credential refs are still
-absent. Do not select an unavailable route as the default.
+## 验证
 
-## Install / verify / rollback
+`node --test test/failover.test.mjs`（10 项机制测试，使用通用夹具）。
 
-1. Record current profile snapshot and hashes. First exercise the package in
-   an isolated temp `DSH_HOME` profile (compose + boot), never against live
-   sessions first.
-2. In the active profile call `plugin_manager install_bundle` with this
-   directory as target. Read the returned `application`/`nextStep`; if not
-   `applied` or a nextStep remains, stop and record the real state. Do not
-   hand-edit the profile, run pnpm inside it, or create a junction.
-3. Verify the new plugin loads (`list_plugins` shows active, build/pid via
-   logs or runtime) and open a NEW session to read the effective model with
-   the current credential. Do not assume the existing session switched.
-4. Rollback: `plugin_manager remove_bundle` the new bundle and verify the
-   removed state/effective config. The old repository remains untouched as a
-   source record; old bundle was already absent from the reset profile.
+## 许可
 
-`configEditor.remove()` has no undo and cannot delete profile overrides; this
-package does not write config. A new process/restart is separate verification;
-if only user restart can prove it, record `blocked`, not done.
-
-## License
-
-MIT — see `LICENSE`. Source attribution and runtime limitations are recorded
-here; this is a working-tree baseline, not a claim of a clean clone.
+MIT — 见 `LICENSE`。

@@ -8,7 +8,7 @@
 | `sample.vi` | 2,570 字节 | 真实 VI 文件，本身就是一个完整的 `LVIN` RSRC 容器 |
 | `sample.llb` | 11,800 字节 | 用 `pwre.labview.pack_llb` 把下面 3 个真实文件重新打成的 `LVAR` 容器（zip + LabVIEW XOR 流） |
 
-来源：某 LabVIEW 程序（例如 `RealTest.exe`）内嵌
+来源：某 LabVIEW 程序内嵌
 LLB 的 `LVzp` 段用 `pwre.labview.lvzp_decrypt` 解出来的标准 zip（2,038 个条目，
 原样 `app.zip` 未入库）。
 

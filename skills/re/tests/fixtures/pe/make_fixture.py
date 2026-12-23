@@ -1,6 +1,6 @@
 """生成 / 重生成 PE 资源夹具。
 
-真实目标示例：一个 32 MB 的 LabVIEW 程序（如 `RealTest.exe`）。
+真实目标示例：一个 32 MB 的 LabVIEW 程序。
 它的 .rsrc 占文件 99.6%，其中 RT_RCDATA #2 是 32,760,432 字节的
 LabVIEW RSRC 容器（文件偏移 0x1E598），而 .text 只有 30 KB。
 
@@ -20,7 +20,7 @@ import struct
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_REAL = Path("RealTest.exe")
+DEFAULT_REAL = Path("sample.exe")
 SAMPLE_SIZE = 4096
 HEAD_SIZE = 0x1000
 
@@ -29,7 +29,7 @@ DEMO_RCDATA = (b"RSRC\r\n\x00\x03PWRE-DEMO-RCDATA" + bytes(64))[:64]
 DEMO_MANIFEST = (
     b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
     b'<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">\r\n'
-    b"  <!-- pwre minimal PE fixture: resource layout mirrors RealTest.exe -->\r\n"
+    b"  <!-- pwre minimal PE fixture: resource layout mirrors the real target -->\r\n"
     b"</assembly>\r\n"
 )
 DEMO_VERSION = b"\x00" * 16

@@ -1,7 +1,7 @@
 # desktop（z-skill）
 
-给 DSH（DeepSeek Harness）用的 Windows 桌面控制工具。一个 exe，零运行时依赖。
-本技能位于 z-skill 仓库的 `skills/desktop`。
+给 DSH 用的 Windows 桌面控制工具。一个 exe，零运行时依赖。
+本技能位于 z-skill 仓库的 `skills/desktop`。agent 用法见同目录的 `SKILL.md`；本文只讲设计、安装与完整输出 schema。
 
 **它不做物理输入：不发 `SendInput`、不移动光标、不把窗口切到前台。**
 
@@ -35,11 +35,11 @@ Qt 程序、Win32 自绘界面、把控件拆成子 HWND 的上位机，恰好�
   多个候选再按矩形重叠 > 30% 消歧——窗口整体移动/滚动时 ref 不会全部失效。
 - **属性走 UIA CacheRequest**，一个元素一次跨进程调用。Qt 窗口 130 个元素约 30 ms。
 - **每个动作后的回读验证**：`select`/`toggle` 读状态、列表项 `invoke` 读选中态、`set` 返回 `value_matches`。
-  回读预算 `--verify-ms N`（默认 400ms，原来固定 150ms）。`select` / 列表项 `invoke`（Becomes）回读没变
-  会自动退回后台点击；`toggle`（Flips）默认**不回退**——响应慢的程序回读时状态还没更新，再点一次会把它
-  翻回去造成双动作，所以只返回 `semantic:toggle-unverified` + `note` 提示重新读状态确认。
-  确认目标确实没反应时才加 `--fallback` 启用旧回退逻辑。结果的 `mode` 为 `semantic:*` /
-  `bg:*-fallback` / `semantic:*-unverified`；`before` 读不到状态时也纳入验证，不再直接放行。
+   回读预算 `--verify-ms N`（默认 400ms）。`select` / 列表项 `invoke`（Becomes）回读没变
+   会自动退回后台点击；`toggle`（Flips）默认**不回退**——响应慢的程序回读时状态还没更新，再点一次会把它
+   翻回去造成双动作，所以只返回 `semantic:toggle-unverified` + `note` 提示重新读状态确认。
+   确认目标确实没反应时才加 `--fallback`。结果的 `mode` 为 `semantic:*` /
+   `bg:*-fallback` / `semantic:*-unverified`；`before` 读不到状态时也纳入验证，不直接放行。
 - **后台点击会做客户区边界检查**：元素滚出视口时直接报 `POINT_OUTSIDE`，不会静默点空。
 - **消息投给坐标下最深的子窗口**：经典 Win32 程序把页签/工具条做成子 HWND，投给顶层窗口等于没点。
 - **键盘消息发给真正有焦点的子控件**（线程 `hwndFocus` → 可聚焦的 edit/document → 顶层窗口），
@@ -51,23 +51,16 @@ Qt 程序、Win32 自绘界面、把控件拆成子 HWND 的上位机，恰好�
 
 ## 安装
 
-技能随 z-skill 提供，源码在 `skills/desktop`。`desk.exe` 不再提交进 Git，两种方式取得：
-
-1. **release 资产（日常）**：从 GitHub Releases 取 `desktop-v*` tag 对应的
-   `desk.exe` 与 `desk.exe.sha256`，校验后放到本技能根目录。
-2. **本机构建（开发）**：装好 Rust 工具链，在技能根目录运行 `build.cmd`
-   （或 `cargo build --release` 后把 `target\release\desk.exe` 复制到技能根）。
-   `target/` 与 `desk.exe` 都在 `.gitignore` 里，不会入库。
+技能随 z-skill 提供，源码在 `skills/desktop`。`desk.exe` 由本地构建得到，`target/` 与 `desk.exe`
+都在 `.gitignore` 里，不进仓：装好 Rust 工具链，在技能根目录运行 `build.cmd`
+（或 `cargo build --release` 后把 `target\release\desk.exe` 复制到技能根）。
 
 安装到 DSH 时让技能目录指向仓库里的 `skills/desktop`（junction，本机不留副本）。
 用 z-skill 根目录的 `install.ps1` 会自动完成；手工则是把技能根链接到本机的技能目录，
 例如 `~/.dsh/skills/desktop` → `<z-skill>/skills/desktop`，具体位置以本机机器文档为准。
 
-CI / release 约定（z-skill 根 `.github/workflows/`）：
-
-- `desktop-ci.yml`：改动 `skills/desktop/**` 或 `desktop-*.yml` 时在 Windows 上跑
-  fmt / clippy / test / release build。
-- `desktop-release.yml`：推 `desktop-v*` tag 时构建并发布 `desk.exe` + sha256。
+CI（z-skill 根 `.github/workflows/desktop-ci.yml`）：改动 `skills/desktop/**` 或 `desktop-*.yml`
+时在 Windows 上跑 fmt / clippy / test / release build。
 
 ## 用法
 
@@ -98,8 +91,32 @@ if (-not (Test-Path $desk)) { $desk = (Get-Command desk.exe).Source }
 {"version":"0.1.0","ok":true,"command":"snap","elapsed_ms":31,
  "side_effects":{"foreground_restored":false,"foreground_stolen":false},"data":{...}}
 {"version":"0.1.0","ok":false,"command":"click",
- "error":{"code":"STALE_REF","message":"界面已变化…","retry":"safe"}}
+  "error":{"code":"STALE_REF","message":"界面已变化…","retry":"safe"}}
 ```
+
+失败信封的 `error.retry`：`safe` 表示动作肯定没落地，可重试；`unsafe` 表示可能已生效，先重新读状态再决定，不要盲目重试。完整错误码：
+
+| 错误码 | 含义 | 处理 |
+| --- | --- | --- |
+| `STALE_REF` | 界面变了，旧 ref 失效 | 重新 `snap`，用新 ref |
+| `AMBIGUOUS_TARGET` | 同名元素太多，无法确定 | 重新 `snap` 换 ref；或 `--mode bg` 按坐标点 |
+| `POINT_OUTSIDE` | 元素滚出视口，坐标点不到 | 先 `scrollitem`，再点 |
+| `NO_PATTERN` | 该元素没有这个 UIA 动作 | 换动作（`select`/`toggle`）或加 `--mode bg` |
+| `BG_DELIVER_FAILED` | 目标不处理投递的消息 | 目标可能挂起，或在 DirectX/UIPI 环境里 |
+| `WINDOW_GONE` | 窗口已关闭 | 重新 `windows` 找 |
+| `PROCESS_NOT_FOUND` | `state --pid` 的进程不存在 | 用 `windows --all` 确认 pid / 进程是否已退出 |
+| `ELEVATION_MISMATCH` | 目标完整性比你高，UIPI 会拦消息 | 管理员运行 DSH，或 `desk elevate -- <同样的命令>` |
+| `WAIT_TIMEOUT` | 等待条件没出现 | 加大 `--timeout-ms`；先确认程序真的在执行 |
+| `WATCHDOG_TIMEOUT` | 命令超时（目标挂死） | 先 `status`/`windows` 确认，必要时重启目标 |
+| `POINT_UNKNOWN` | 元素在视口外且滚不进来 | 先 `scrollitem`，或用语义动作 |
+| `NEED_ADMIN` | 当前不是管理员 | 管理员启动 DSH/终端，或 `desk elevate -- ...` |
+| `BAD_ARGS` | 参数/选项不对（含拼错、缺值） | 按 `desk help` 改；动作类命令必须给 `--window`/`--ref` |
+| `BAD_REF` | ref 格式不对或快照 id 非法 | ref 必须来自本次 `desk snap` |
+| `BAD_WINDOW_ID` | 窗口 id 格式不对 | 形如 `w-1a2b3c` |
+| `SNAPSHOT_NOT_FOUND` | 快照被清理（只保留最近 30 份） | 重新 `desk snap`；`wait`/`--verify` 不落盘 |
+| `ACTION_FAILED` | UIA 动作本身失败 | 换动作或 `--mode bg` |
+| `TARGET_PROTECTED` | 读不到目标进程令牌（PPL/受保护进程） | 无法自动化，走官方接口 |
+| `ELEVATE_FAILED` / `ELEVATE_TIMEOUT` / `ELEVATED_COMMAND_FAILED` | 提权执行失败/超时/子命令失败 | 看 `details.result` |
 
 ## 窗口遥测（排障 / 逆向）
 
@@ -114,7 +131,7 @@ if (-not (Test-Path $desk)) { $desk = (Get-Command desk.exe).Source }
 ### `desk windows --json [--all] [--pid N] [--title SUBSTR]`
 
 ```powershell
-& $desk windows                       # 默认：可见、非工具窗口、标题非空、非本进程（旧行为）
+& $desk windows                       # 默认：可见、非工具窗口、标题非空、非本进程
 & $desk windows --all                 # 连隐藏窗口 / DWM 幽灵窗口一起列
 & $desk windows --all --pid 2080      # 只看某个进程的窗口
 & $desk windows --title 记事本        # 标题子串；不区分 ASCII 大小写
@@ -149,9 +166,6 @@ if (-not (Test-Path $desk)) { $desk = (Get-Command desk.exe).Source }
   "owner_hwnd":0,"exstyle":0,"rect":{"x":-32000,"y":-32000,"w":160,"h":28},
   "topmost":false,"ghost":true,"focused":false,"dpi":96,"elevated":false,"integrity":"system (0x4000)"}]}}
 ```
-
-> **契约变化**：`windows` 的 `data` 从裸数组改成了 `{"count":N,"windows":[...]}`。
-> 旧脚本把 `.data[]` 改成 `.data.windows[]`。其余命令的输出形状没变。
 
 ### `desk watch --json --seconds N [--interval-ms 200] [--pid N] [--title 文本] [--all]`
 
@@ -238,7 +252,6 @@ hung,ghost,owner,foreground}`。
   `stolen:true, restored:false` 表示发生过抢占但 `SetForegroundWindow` 被拒绝（Unrestored），
   需要人工注意；`stolen:false` 表示没人抢前台。
 - `launch` / `restore` 用 `SW_SHOWNOACTIVATE`，`move` / `resize` 用 `SWP_NOACTIVATE`，都不激活窗口。
-- `focus` 命令已删除（调用返回 `DISABLED`）；`--mode physical` 已删除（返回 `BAD_ARGS`）。
 - 需要临时压住"自己定时置顶"的上位机时用 `desk guard --seconds N`。
 
 ## 完整性级别（UIPI）
@@ -271,7 +284,7 @@ UIPI（User Interface Privilege Isolation）规定：**低级别进程不能把�
   这类目标应该用 CDP（`edge-browser` 技能）。
 - **最小化窗口**：UIA 语义动作通常还能用；坐标点击不行（没有布局），先 `restore`。
 - **提权窗口**：本进程需要与目标同级或更高完整性，否则消息会被 UIPI 丢弃。
-- **输入法**：`type` 默认走 `WM_CHAR`，会绕过输入法；`--method paste` 会临时占用剪贴板，命令结束会恢复原文本；原本不是文本（图片/文件）时无法还原，返回里 `clipboard_restored:false`。
+- **输入法**：`type` 默认走 `WM_CHAR`，会绕过输入法；`--method paste` 会临时占用剪贴板，命令结束会恢复原文本；不是文本（图片/文件）时无法还原，返回里 `clipboard_restored:false`。
 - **看门狗**：UIA / PrintWindow 都是阻塞调用，单条命令默认 60 秒（`DESK_WATCHDOG_MS` 可调）没返回就报 `WATCHDOG_TIMEOUT` 并退出，不会永久挂住；`--timeout-ms` / `--seconds` 会按声明值放宽。
 - **`key` 是 best-effort**：`WM_KEYDOWN/UP` 用 `PostMessage` 投进目标线程消息队列，消息循环有机会跑 `TranslateAccelerator` / `IsDialogMessage`；但少数程序只认真实输入，快捷键仍可能不触发。返回里的 `mode` 会说明走的是投递路径。
 - 只支持 Windows 10 1809+ / Windows 11。

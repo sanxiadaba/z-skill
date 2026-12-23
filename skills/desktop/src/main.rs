@@ -260,7 +260,7 @@ fn run_ctx(
                 let uia = Uia::new()?;
                 Ok(("info".into(), act::info(&uia, ref_id)?))
             }
-            "scrollitem" | "scrollinto" => {
+            "scrollitem" => {
                 let r = args.positionals();
                 let ref_id = r.first().ok_or_else(|| need("<@ref>"))?;
                 let uia = Uia::new()?;
@@ -346,10 +346,6 @@ fn run_ctx(
             "elevate" => Ok(("elevate".into(), elevate_cmd(&argv[1..])?)),
             "run" => Ok(("run".into(), run_cmd(&args)?)),
             "selftest" => Ok(("selftest".into(), selftest::run()?)),
-            "focus" => Err(
-                DeskError::new("DISABLED", "focus 已禁用：本工具不会把窗口切到前台")
-                    .with_suggestion("用 snap/click 在后台操作"),
-            ),
             "minimize" | "maximize" | "restore" | "close" => {
                 Ok((cmd.into(), window_action(cmd, &args)?))
             }

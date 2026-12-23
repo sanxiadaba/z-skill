@@ -218,7 +218,7 @@ pub const HELP_MAIN: &str = r#"desk — Windows 桌面控制（观察 / 语义�
   toggle   <@ref>                        切换勾选状态
   set      <@ref> <值>                   直接写值（ValuePattern）
   expand   <@ref> / collapse <@ref>      展开 / 折叠（菜单、树节点、下拉框）
-  scrollitem <@ref>   (别名 scrollinto)   把滚出视口的元素滚回可见区
+   scrollitem <@ref>                      把滚出视口的元素滚回可见区
    realize   <@ref>                        把虚拟化列表项实体化（配合 scrollitem）
   scroll   <@ref> <增量>                 或 --window <id> --xy X,Y
   wheel    --window <id> [--delta -120] [--xy X,Y]
@@ -249,7 +249,7 @@ ref 形如 @s1a2b:e3，由 snap 生成；界面一变就重新 snap。
 pub fn help_for(cmd: &str) -> &'static str {
     match cmd {
         "windows" => {
-            "desk windows [--all] [--pid N] [--title SUBSTR]\n列出顶层窗口。默认只列可见、非工具窗口、标题非空、且不是本进程的窗口（旧行为）。\n--all 连隐藏/工具窗口一起列（含 DWM 幽灵窗口）；--pid 按进程过滤；--title 按标题子串过滤（不区分 ASCII 大小写）。\n输出 data = {\"count\":N,\"windows\":[{hwnd,title,class,visible,minimized,hung,pid,tid,exe,owner_hwnd,exstyle,rect{x,y,w,h},topmost,ghost,...}]}。"
+            "desk windows [--all] [--pid N] [--title SUBSTR]\n列出顶层窗口。默认只列可见、非工具窗口、标题非空、且不是本进程的窗口。\n--all 连隐藏/工具窗口一起列（含 DWM 幽灵窗口）；--pid 按进程过滤；--title 按标题子串过滤（不区分 ASCII 大小写）。\n输出 data = {\"count\":N,\"windows\":[{hwnd,title,class,visible,minimized,hung,pid,tid,exe,owner_hwnd,exstyle,rect{x,y,w,h},topmost,ghost,...}]}。"
         }
         "watch" => {
             "desk watch --seconds N [--interval-ms 200] [--pid N] [--title SUBSTR] [--all]\n在 N 秒内按间隔采样窗口集合，只返回变化事件。\n事件 kind：add/remove/title/shown/hidden/hung/respond；t_ms 是相对开始采样的毫秒。\ndata = {\"seconds\":N,\"interval_ms\":200,\"samples\":N,\"events\":[...],\"final\":[窗口快照]}。\n--uia（需 --window）：改为订阅该窗口子树的 UIA 结构变化事件，不轮询；data.source=\"uia-events\"，\nt_ms 同样相对开始采样。捕获的是结构变化（控件增删/重排），不是文本输入。"

@@ -14,6 +14,10 @@ export const C = {
   termText: '#E8E6E1',
   termGreen: '#9FD08A',
   termRed: '#F08A7B',
+  // Subtitle overlay tokens (independent of paper/ink so subtitles work on any scene).
+  subtitleInk: '#FFFFFF',
+  subtitleStroke: 'rgba(0,0,0,0.95)',
+  subtitleScrim: 'transparent',
 };
 
 export const F = {

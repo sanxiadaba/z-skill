@@ -14,7 +14,8 @@ import { PageSession } from './page.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
-const DATA_DIR = process.env.DSH_EDGE_DATA || path.join(HOME, '.dsh', 'browser');
+const DSH_HOME = process.env.DSH_HOME || path.join(HOME, '.dsh');
+const DATA_DIR = process.env.DSH_EDGE_DATA || path.join(DSH_HOME, 'browser');
 const PROFILE_DIR = path.join(DATA_DIR, 'edge-profile');
 const DAILY_PROFILE = path.join(DATA_DIR, 'edge-daily');
 const SHOTS_DIR = path.join(DATA_DIR, 'screenshots');

@@ -15,23 +15,35 @@ function Add-Error([string]$Message) { $script:errors += $Message }
 function Add-Warning([string]$Message) { $script:warnings += $Message }
 
 $required = @(
+    # 顶层骨架与常驻规则
     'rules\AGENTS.md',
     'install.ps1',
     'uninstall.ps1',
     'scripts\doctor.ps1',
     'scripts\dsh-doctor.ps1',
     'scripts\zskill-common.ps1',
+
+    # work：内核 + 全部参考 + 核心脚本/测试 + 通用模板
+    # （state.md / project-AGENTS.md 由 P2 删除，不硬锁）
     'skills\work\SKILL.md',
     'skills\work\references\design.md',
     'skills\work\references\audit.md',
     'skills\work\references\evolution.md',
     'skills\work\references\dsh.md',
     'skills\work\references\facts.md',
+    'skills\work\references\network.md',
+    'skills\work\references\context.md',
     'skills\work\scripts\facts.mjs',
+    'skills\work\scripts\net.mjs',
+    'skills\work\scripts\env-scan.mjs',
     'skills\work\tests\facts.test.mjs',
     'skills\work\tests\contract.test.mjs',
-    'skills\work\templates\state.md',
-    'skills\work\templates\project-AGENTS.md',
+    'skills\work\tests\network.test.mjs',
+    'skills\work\tests\context.test.mjs',
+    'skills\work\templates\context.md',
+    'skills\work\templates\glossary.md',
+
+    # dsh 插件：清单、入口与测试
     'dsh\work-always-on\package.json',
     'dsh\work-always-on\index.js',
     'dsh\work-always-on\gate.js',
@@ -41,10 +53,25 @@ $required = @(
     'dsh\work-always-on\test\index.test.mjs',
     'dsh\personalize\package.json',
     'dsh\personalize\failover.js',
+    'dsh\personalize\test\failover.test.mjs',
     'dsh\personalize\cordis.patch.yml',
     'dsh\personalize\README.md',
+
+    # 进化台账：P1 只重写内容，文件保留
     'evolution\LEDGER.md',
-    'evolution\events\E-2026-12-19-01.md'
+
+    # video：最小真工具底座；reference 的路由由下方孤儿检查按存在性派生守卫，不硬编码枚举
+    'skills\video-director\SKILL.md',
+    'skills\video-director\references\narration.md',
+    'skills\video-director\scripts\polyphones.json',
+    'skills\video-director\scripts\_ffmpeg.mjs',
+    'skills\video-director\scripts\_ffmpeg.py',
+    'skills\video-director\scripts\build.mjs',
+    'skills\video-director\scripts\check.mjs',
+    'skills\video-director\scripts\speak.mjs',
+    'skills\video-director\scripts\shotcraft.mjs',
+    'skills\video-director\tests\ffmpeg.test.mjs',
+    'skills\video-director\tests\tools.test.mjs'
 )
 foreach ($rel in $required) {
     $p = Join-Path $RepoRoot $rel
@@ -68,6 +95,57 @@ foreach ($dir in $allSkillDirs) {
     }
 }
 
+# 派生不变量：SKILL.md 以 references/xxx.md 形式路由的文件必须真实存在。
+# 负向后顾排除 skills/work/references/xxx.md 这类跨技能路径；存在性按全仓
+# references/ 判定，使 "work `references/network.md`" 这类跨技能引用也能解析。
+# 反向孤儿（目录里有但全仓没有任何文档提到的 .md）只报 warning，不阻断。
+$routePattern = '(?<![\\/\w-])references\/([\w-]+\.md)'
+$referenceOwners = @{}
+foreach ($skillDir in $allSkillDirs) {
+    $refsDir = Join-Path $skillDir.FullName 'references'
+    if (Test-Path -LiteralPath $refsDir) {
+        foreach ($f in Get-ChildItem -LiteralPath $refsDir -Filter '*.md' -File -ErrorAction SilentlyContinue) {
+            $referenceOwners[$f.Name] = $true
+        }
+    }
+}
+$routedRefs = @{}
+foreach ($skillDir in $allSkillDirs) {
+    $mdFiles = @()
+    $skillFile = Join-Path $skillDir.FullName 'SKILL.md'
+    if (Test-Path -LiteralPath $skillFile) { $mdFiles += Get-Item -LiteralPath $skillFile }
+    $refsDir = Join-Path $skillDir.FullName 'references'
+    if (Test-Path -LiteralPath $refsDir) {
+        $mdFiles += @(Get-ChildItem -LiteralPath $refsDir -Filter '*.md' -File -ErrorAction SilentlyContinue)
+    }
+    foreach ($md in $mdFiles) {
+        $text = Get-Content -LiteralPath $md.FullName -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+        if (-not $text) { continue }
+        foreach ($m in [regex]::Matches($text, $routePattern)) { $routedRefs[$m.Groups[1].Value] = $true }
+    }
+}
+$repoMdJoined = (@(Get-ChildItem -LiteralPath $RepoRoot -Recurse -Filter '*.md' -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -notmatch '\\(\.git|node_modules|\.venv)\\' -and $_.FullName -notmatch '\\skills\\[^\\]+\\references\\[^\\]+\.md$' } |
+    ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8 -ErrorAction SilentlyContinue }) -join "`n")
+foreach ($skillDir in $allSkillDirs) {
+    $skillFile = Join-Path $skillDir.FullName 'SKILL.md'
+    if (-not (Test-Path -LiteralPath $skillFile)) { continue }
+    $skillText = Get-Content -LiteralPath $skillFile -Raw -Encoding UTF8
+    foreach ($ref in @([regex]::Matches($skillText, $routePattern) | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)) {
+        if (-not $referenceOwners.ContainsKey($ref)) {
+            Add-Error "skills/$($skillDir.Name)/SKILL.md routes to missing reference: references/$ref"
+        }
+    }
+    $refsDir = Join-Path $skillDir.FullName 'references'
+    if (Test-Path -LiteralPath $refsDir) {
+        foreach ($f in Get-ChildItem -LiteralPath $refsDir -Filter '*.md' -File -ErrorAction SilentlyContinue) {
+            if (-not $routedRefs.ContainsKey($f.Name) -and -not $repoMdJoined.Contains($f.Name)) {
+                Add-Warning "skills/$($skillDir.Name)/references/$($f.Name) is an orphan: not routed by any skill doc"
+            }
+        }
+    }
+}
+
 $skillDirs = Get-SkillDirs -RepoRoot $RepoRoot
 foreach ($dir in $skillDirs) {
     $skillFile = Join-Path $dir.FullName 'SKILL.md'
@@ -86,16 +164,35 @@ foreach ($dir in $skillDirs) {
     }
 }
 
-# work 是唯一常驻内核：体积是硬预算，六节与按需参考是结构契约。
+# work 是唯一常驻内核：体积是硬预算，编号节（≥3）与按需参考是结构契约。
 $workKernel = Join-Path $RepoRoot 'skills\work\SKILL.md'
 if (Test-Path -LiteralPath $workKernel) {
     $workBytes = (Get-Item -LiteralPath $workKernel).Length
     if ($workBytes -gt 10000) { Add-Error "skills/work/SKILL.md is $workBytes bytes, over the hard 10,000-byte work kernel budget" }
     $workText = Get-Content -LiteralPath $workKernel -Raw -Encoding UTF8
-    $workSections = [regex]::Matches($workText, '(?m)^## [1-6]\. ')
-    if ($workSections.Count -ne 6) { Add-Error "skills/work/SKILL.md must have six numbered kernel sections (found $($workSections.Count))" }
-    foreach ($reference in @('design.md', 'audit.md', 'evolution.md', 'dsh.md', 'facts.md')) {
+    $workSections = [regex]::Matches($workText, '(?m)^## \d+\. ')
+    if ($workSections.Count -lt 3) { Add-Error "skills/work/SKILL.md must have at least 3 numbered kernel sections (found $($workSections.Count))" }
+    foreach ($reference in @('design.md', 'audit.md', 'evolution.md', 'dsh.md', 'facts.md', 'network.md', 'context.md')) {
         if ($workText -notmatch [regex]::Escape($reference)) { Add-Error "skills/work/SKILL.md does not route to references/$reference" }
+    }
+}
+
+# 公共 video-director 文档不得再次混入项目实例、病史/轮次语境或本机绝对路径。
+$leakDocs = @((Join-Path $RepoRoot 'skills\video-director\SKILL.md')) + @(
+    Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'skills\video-director\references') -Filter '*.md' | ForEach-Object { $_.FullName }
+)
+$leakPatterns = @(
+    @{ Pattern = '站号列表|每站|三站|六站|六零件|纸墨舞台|548 行|用户 #\d+'; Label = 'project-instance vocabulary' },
+    @{ Pattern = '本轮|本片|未在本项目|项目锁\s*\d|toolsmith 报告\s*§'; Label = 'stray project round/evidence context' },
+    @{ Pattern = '[A-Za-z]:\\'; Label = 'local absolute path' }
+)
+foreach ($leakDoc in $leakDocs) {
+    if (-not (Test-Path -LiteralPath $leakDoc)) { continue }
+    $leakText = Get-Content -LiteralPath $leakDoc -Raw -Encoding UTF8
+    foreach ($leakPattern in $leakPatterns) {
+        if ($leakText -match $leakPattern.Pattern) {
+            Add-Error "public video-director doc has $($leakPattern.Label) in ${leakDoc}: $($Matches[0])"
+        }
     }
 }
 
@@ -137,7 +234,7 @@ $obsoleteClaims = @(
     '只允许一个最小 Host 激活插件',
     '不做跨机'
 )
-$claimFiles = @('README.md', 'COMPARISON.md', 'skills\work\SKILL.md', 'skills\work\templates\state.md', 'dsh\work-always-on\README.md', 'dsh\work-always-on\locale\en.json', 'dsh\work-always-on\locale\zh.json')
+$claimFiles = @('README.md', 'skills\work\SKILL.md', 'skills\work\templates\state.md', 'dsh\work-always-on\README.md', 'dsh\work-always-on\locale\en.json', 'dsh\work-always-on\locale\zh.json')
 foreach ($rel in $claimFiles) {
     $file = Join-Path $RepoRoot $rel
     if (-not (Test-Path -LiteralPath $file)) { continue }
@@ -161,7 +258,8 @@ $privatePatterns = @(
     ('_' + 'ed' + '25519'),
     ('frp' + 'c')
 )
-$localPatternFile = Join-Path $env:USERPROFILE '.dsh\machine\private-patterns.txt'
+$dshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
+$localPatternFile = Join-Path $dshHome 'machine\private-patterns.txt'
 if (Test-Path -LiteralPath $localPatternFile) {
     foreach ($line in Get-Content -LiteralPath $localPatternFile -Encoding UTF8) {
         $trimmed = $line.Trim()

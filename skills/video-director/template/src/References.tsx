@@ -14,8 +14,7 @@ type ReferenceSource = {
   locator: string;
   url?: string;
 };
-type ReferenceEnvironment = {id: string; label?: string; summary: string};
-type ReferencesData = {sources: ReferenceSource[]; environments: ReferenceEnvironment[]};
+type ReferencesData = {sources: ReferenceSource[]; environments?: unknown[]};
 type ReferencesPage = {sources: string[]; environments: string[]; fontPx?: number};
 type ReferencesLayout = {
   title?: string;
@@ -28,7 +27,6 @@ const data = referencesJson as unknown as ReferencesData;
 const layout = layoutJson as unknown as ReferencesLayout;
 const pj = project as unknown as ProjectShape;
 const sourceById = new Map(data.sources.map((s) => [s.id, s]));
-const environmentById = new Map(data.environments.map((e) => [e.id, e]));
 
 const TYPE_LABELS: Record<string, string> = {
   standard: '标准',
@@ -87,7 +85,7 @@ export const References: React.FC = () => {
   const page = pages[pageIndex];
   const fontPx = page.fontPx && page.fontPx > 0 ? page.fontPx : 26;
   const title = layout.title || pj.referencesTitle || '引用资料';
-  const hasAny = data.sources.length + data.environments.length > 0;
+  const hasAny = data.sources.length > 0;
 
   const sectionHeader = (text: string): React.ReactNode => (
     <div style={{fontFamily: F.sans, fontWeight: 700, fontSize: fontPx * 0.72, lineHeight: 1.2, letterSpacing: 2, color: C.ink3}}>
@@ -139,30 +137,15 @@ export const References: React.FC = () => {
           </>
         ) : null}
 
-        {page.environments.length ? (
-          <>
-            {sectionHeader('实测环境')}
-            {page.environments.map((id) => {
-              const environment = environmentById.get(id);
-              if (!environment) return null;
-              return (
-                <div key={environment.id} style={{fontFamily: F.sans, fontSize: fontPx * 0.78, lineHeight: 1.4, color: C.ink2, overflowWrap: 'anywhere', wordBreak: 'break-word'}}>
-                  {environment.summary}
-                </div>
-              );
-            })}
-          </>
-        ) : null}
-
         {!page.sources.length && !page.environments.length ? (
           <div style={{fontFamily: F.sans, fontSize: fontPx * 0.9, lineHeight: 1.5, color: C.ink2}}>
-            {hasAny ? '本页没有引用条目。' : '本片没有需要列出的外部引用或实测环境。'}
+            {hasAny ? '本页没有引用条目。' : '本片没有需要列出的外部权威来源。'}
           </div>
         ) : null}
       </div>
 
       <div style={{fontFamily: F.mono, fontSize: 20, lineHeight: 1.3, color: C.ink3, marginTop: 12}}>
-        由 .dsh/facts.json 生成 · 与《发布信息.md》《来源与许可.md》同源
+        由 .dsh/facts.json 生成（对外权威来源） · 与《发布信息.md》《来源与许可.md》同源
       </div>
     </AbsoluteFill>
   );

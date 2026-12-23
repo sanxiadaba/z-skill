@@ -80,8 +80,63 @@ class EngineVersionTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HTTPS_PROXY": "socks5://127.0.0.1:1080"}, clear=True):
             with self.assertRaises(ReError):
                 engines._proxy_map()
-        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:7890"}, clear=True):
-            self.assertEqual(engines._proxy_map(), {"https": "http://127.0.0.1:7890"})
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:8080"}, clear=True):
+            self.assertEqual(engines._proxy_map(), {"https": "http://127.0.0.1:8080"})
+
+    def test_proxy_from_server_parses_scheme_mapping_and_rejects_socks(self):
+        self.assertEqual(
+            engines._proxy_from_server("http=proxy.local:8080;https=proxy.local:8443"),
+            {"http": "http://proxy.local:8080", "https": "http://proxy.local:8443"},
+        )
+        self.assertEqual(
+            engines._proxy_from_server("proxy.local:3128"),
+            {"http": "http://proxy.local:3128", "https": "http://proxy.local:3128"},
+        )
+        with self.assertRaises(ReError):
+            engines._proxy_from_server("socks=proxy.local:1080")
+        with self.assertRaises(ReError):
+            engines._proxy_from_server("socks5://proxy.local:1080")
+
+    def test_windows_proxy_prefers_wininet_and_falls_back_to_hkcu_environment(self):
+        def fake_read(key_path, names):
+            if "Internet Settings" in key_path:
+                return {"ProxyEnable": 1, "ProxyServer": "http=proxy.local:8080;https=proxy.local:8443"}
+            return {}
+
+        with mock.patch.object(engines, "_read_registry", side_effect=fake_read):
+            self.assertEqual(
+                engines._windows_proxy_map(),
+                {"http": "http://proxy.local:8080", "https": "http://proxy.local:8443"},
+            )
+
+        def fallback_read(key_path, names):
+            if "Internet Settings" in key_path:
+                return {}
+            return {"ProxyEnable": 1, "ProxyServer": "proxy.local:3128"}
+
+        with mock.patch.object(engines, "_read_registry", side_effect=fallback_read):
+            self.assertEqual(
+                engines._windows_proxy_map(),
+                {"http": "http://proxy.local:3128", "https": "http://proxy.local:3128"},
+            )
+
+    def test_windows_proxy_disabled_or_socks_wininet_is_not_misused(self):
+        def disabled(key_path, names):
+            if "Internet Settings" in key_path:
+                return {"ProxyEnable": 0, "ProxyServer": "proxy.local:8080"}
+            return {"ProxyEnable": 1, "ProxyServer": "proxy.local:3128"}
+
+        with mock.patch.object(engines, "_read_registry", side_effect=disabled):
+            self.assertEqual(engines._windows_proxy_map(), {})
+
+        def socks(key_path, names):
+            if "Internet Settings" in key_path:
+                return {"ProxyEnable": 1, "ProxyServer": "socks=proxy.local:1080"}
+            return {}
+
+        with mock.patch.object(engines, "_read_registry", side_effect=socks):
+            with self.assertRaises(ReError):
+                engines._windows_proxy_map()
 
     def _version(self, text):
         done = mock.Mock(returncode=0, stdout="", stderr=text)

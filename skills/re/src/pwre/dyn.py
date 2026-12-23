@@ -230,10 +230,7 @@ def _resolve_script(value) -> Path:
     raise ReError(f"找不到脚本：{value}", hint=f"内置脚本：{', '.join(p.name for p in scripts())}；也可以给 .js 的绝对路径", code=2)
 def _ready(name):
     ensure_frida()
-    try:
-        from . import device
-    except ImportError as exc:
-        raise ReError("设备层不可用：pwre.device 没有合入", hint="等 R-01 合入；部署/连接都需要它", code=3) from exc
+    from . import device
     dev = device.get(name)
     try:
         connect(dev)

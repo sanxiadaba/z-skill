@@ -49,7 +49,6 @@ pub const COMMANDS: &[CmdSpec] = &[
     cmd("expand", true),
     cmd("collapse", true),
     cmd("scrollitem", true),
-    cmd("scrollinto", true),
     cmd("realize", true),
     cmd("scroll", true),
     cmd("wheel", true),
@@ -74,8 +73,6 @@ pub const COMMANDS: &[CmdSpec] = &[
         needs_admin: true,
         restore_any_foreground: true,
     },
-    // focus 已禁用，保留名字是为了给出明确的 DISABLED，而不是"未知命令"。
-    cmd("focus", true),
 ];
 
 pub fn get(name: &str) -> Option<&'static CmdSpec> {

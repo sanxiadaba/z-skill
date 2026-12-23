@@ -1,4 +1,5 @@
 [
   {"id": "n01", "sec": 0, "text": "把文案放进文件夹，开始制作。", "read": "把文案放进文件夹，开始制作。", "gap": 1.0},
-  {"id": "n02", "sec": 0, "text": "其余的，交给 video director。", "read": "其余的，交给 video director。", "gap": 0.5}
+  {"id": "n02", "sec": 0, "text": "其余的，交给 video director。", "read": "其余的，交给 video director。", "gap": 0.5},
+  {"id": "n03", "sec": 0, "text": "逐字符看 int：三个字母各司其职。", "read": "逐字符看 int：三个字母各司其职。", "gap": 0.4, "explainChars": true, "codeChars": "int", "char_timeline": [{"ch": "i", "start": 0, "end": 18, "highlight": false}, {"ch": "n", "start": 18, "end": 40, "highlight": false}, {"ch": "t", "start": 40, "end": 68, "highlight": true}]}
 ]

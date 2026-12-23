@@ -31,6 +31,11 @@ re setup --ghidra    # 反编译（自动带 JDK）
 re setup --blutter   # Flutter/Dart AOT（首次按目标 Dart 版本构建）
 ```
 
+联网下载（setup/克隆/查 release）统一走 `work` 的网络指引：`skills/work/references/network.md`。
+需要系统代理时可用 `node <work>/scripts/net.mjs run -- .\re.cmd setup --rizin` 自动探测
+环境变量/WinINET 系统代理并注入子进程；SOCKS 代理会被明确拒绝，凭据不进 argv/日志。
+`_proxy_map` 的优先级：环境变量 → Windows WinINET Internet Settings → `HKCU\Environment`。
+
 ## 默认流程
 
 1. **先认**：`re id <文件>` —— 格式、架构、编译器、壳、哈希、可疑线索。

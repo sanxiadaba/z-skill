@@ -3,15 +3,16 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
 import {fileURLToPath} from 'node:url';
-import {spawnSync} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const FACTS = path.resolve(here, '..', 'scripts', 'facts.mjs');
 
-function newProject(video = false) {
+function newProject() {
   const p = fs.mkdtempSync(path.join(os.tmpdir(), 'zskill-facts-'));
-  const r = run(p, video ? ['init', '--video'] : ['init']);
+  const r = run(p, ['init']);
   assert.equal(r.status, 0, r.stderr + r.stdout);
   return p;
 }
@@ -22,6 +23,46 @@ function run(project, args) {
     encoding: 'utf8',
     timeout: 120000,
   });
+}
+
+function runAsync(project, args, env = process.env) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [FACTS, ...args], {cwd: project, env, windowsHide: true});
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (d) => {
+      stdout += d;
+    });
+    child.stderr.on('data', (d) => {
+      stderr += d;
+    });
+    child.on('close', (status) => resolve({status, stdout, stderr}));
+  });
+}
+
+function startServer(handler) {
+  const server = http.createServer(handler);
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve({server, port: server.address().port}));
+  });
+}
+
+const closeServer = (server) => new Promise((resolve) => server.close(resolve));
+
+function downloadSpec(id, url, extra = {}) {
+  return {
+    id,
+    type: 'paper',
+    provenance: 'independent',
+    title: `Fixture ${id}`,
+    year: '2026',
+    locator: 'fixture download',
+    excerpt: 'fixture excerpt',
+    url,
+    ...extra,
+  };
 }
 
 function writeJson(project, name, data) {
@@ -111,50 +152,6 @@ function signClaim(project, id, {reviewer = 'fixture-reviewer', independent = tr
     note: 'fixture semantic review (gate test, not a factual claim about the fixture)',
   };
   writeLedger(project, ledger);
-}
-
-function signVideo(project, {reviewer = 'fixture-video-reviewer'} = {}) {
-  const digestResult = run(project, ['digest', '--video']);
-  assert.equal(digestResult.status, 0, digestResult.stderr + digestResult.stdout);
-  const digest = JSON.parse(digestResult.stdout).video;
-  const ledger = readLedger(project);
-  ledger.video.review = {
-    reviewer,
-    at: new Date().toISOString(),
-    independent: true,
-    assertionsChecked: true,
-    readChecked: true,
-    contentDigest: digest,
-    note: 'fixture video review (gate test, not a factual claim about the fixture)',
-  };
-  writeLedger(project, ledger);
-}
-
-function writeNarration(project, narration) {
-  writeJson(project, 'src/data/narration.json', narration);
-}
-
-async function validVideoProject() {
-  const project = newProject(true);
-  addTextSource(project, 's1');
-  addClaim(project, 'c1', 's1', '第一事实。');
-  addClaim(project, 'c2', 's1', '第二事实。');
-  signClaim(project, 'c1');
-  signClaim(project, 'c2');
-  writeNarration(project, [
-    {id: 'n1', text: '第一事实。', read: '第一事实。', gap: 0.1},
-    {id: 'n2', text: '第二事实。', read: '第二事实。', gap: 0.1},
-    {id: 'n3', text: '我的观点。', read: '我的观点。', gap: 0.1},
-  ]);
-  const ledger = readLedger(project);
-  ledger.video.coverage = [
-    {cue: 'n1', segments: [{text: '第一事实。', kind: 'fact', claims: ['c1']}]},
-    {cue: 'n2', segments: [{text: '第二事实。', kind: 'fact', claims: ['c2']}]},
-    {cue: 'n3', segments: [{text: '我的观点。', kind: 'opinion', claims: []}]},
-  ];
-  writeLedger(project, ledger);
-  signVideo(project);
-  return project;
 }
 
 test('valid normative claim with a real excerpt passes; missing source fails', () => {
@@ -334,80 +331,89 @@ test('a draft standard cannot support a normative claim as if it were formal', (
   fs.rmSync(p, {recursive: true, force: true});
 });
 
-test('video coverage validates cue completeness, segment text, opinion labels and review', async () => {
-  const p = await validVideoProject();
-  const ok = run(p, ['check', '--video', '--json']);
-  assert.equal(ok.status, 0, ok.stderr + ok.stdout);
-  const ledger = readLedger(p);
-  ledger.video.coverage = ledger.video.coverage.filter((c) => c.cue !== 'n3');
-  writeLedger(p, ledger);
-  const missing = run(p, ['check', '--video']);
-  assert.notEqual(missing.status, 0);
-  assert.match(missing.stderr, /missing coverage for narration cue n3/);
-  fs.rmSync(p, {recursive: true, force: true});
+test('source download succeeds with validation and records url/http fields', async () => {
+  const {server, port} = await startServer((req, res) => {
+    const body = Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.from('fixture pdf body')]);
+    res.writeHead(200, {'content-type': 'application/pdf', 'content-length': String(body.length)});
+    res.end(body);
+  });
+  const p = newProject();
+  try {
+    const spec = writeJson(p, 'spec-download-ok.json', downloadSpec('s-dl', `http://127.0.0.1:${port}/ok.pdf`));
+    const r = await runAsync(p, ['source', '--spec', spec, '--timeout', '5', '--retries', '0'], {...process.env, NO_PROXY: '*', no_proxy: '*', HTTP_PROXY: '', HTTPS_PROXY: '', ALL_PROXY: ''});
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    const source = readLedger(p).sources.find((s) => s.id === 's-dl');
+    assert.equal(source.httpStatus, 200);
+    assert.equal(source.contentType, 'application/pdf');
+    assert.match(source.url, /\/ok\.pdf$/);
+    assert.equal(source.artifact.type, 'pdf');
+    assert.ok(fs.existsSync(path.join(p, source.artifact.path)));
+    assert.match(source.artifact.sha256, /^[a-f0-9]{64}$/);
+  } finally {
+    await closeServer(server);
+    fs.rmSync(p, {recursive: true, force: true});
+  }
 });
 
-test('video facts cannot map a multi-sentence fact segment to one claim', async () => {
-  const p = newProject(true);
-  addTextSource(p, 's1');
-  addClaim(p, 'c1', 's1', '第一事实。第二事实。');
-  signClaim(p, 'c1');
-  writeNarration(p, [{id: 'n1', text: '第一事实。第二事实。', read: '第一事实。第二事实。', gap: 0.1}]);
-  const ledger = readLedger(p);
-  ledger.video.coverage = [
-    {cue: 'n1', segments: [{text: '第一事实。第二事实。', kind: 'fact', claims: ['c1']}]},
-  ];
-  writeLedger(p, ledger);
-  signVideo(p);
-  const r = run(p, ['check', '--video']);
-  assert.notEqual(r.status, 0);
-  assert.match(r.stderr, /multiple assertions/);
-  fs.rmSync(p, {recursive: true, force: true});
+test('source download 404 fails without destroying an existing artifact', async () => {
+  const {server, port} = await startServer((req, res) => {
+    res.writeHead(404, {'content-type': 'text/html'});
+    res.end('<html>missing</html>');
+  });
+  const p = newProject();
+  try {
+    const dir = path.join(p, '.dsh', 'evidence', 's-404');
+    fs.mkdirSync(dir, {recursive: true});
+    const existing = path.join(dir, 'missing.pdf');
+    fs.writeFileSync(existing, 'OLD', 'utf8');
+    const spec = writeJson(p, 'spec-download-404.json', downloadSpec('s-404', `http://127.0.0.1:${port}/missing.pdf`));
+    const r = await runAsync(p, ['source', '--spec', spec, '--timeout', '5', '--retries', '0'], {...process.env, NO_PROXY: '*', no_proxy: '*', HTTP_PROXY: '', HTTPS_PROXY: '', ALL_PROXY: ''});
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /HTTP 404/);
+    assert.equal(fs.readFileSync(existing, 'utf8'), 'OLD');
+    assert.equal(readLedger(p).sources.length, 0);
+  } finally {
+    await closeServer(server);
+    fs.rmSync(p, {recursive: true, force: true});
+  }
 });
 
-test('video review is required and its digest goes stale after narration changes', async () => {
-  const p = await validVideoProject();
-  let ledger = readLedger(p);
-  const savedReview = ledger.video.review;
-  delete ledger.video.review;
-  writeLedger(p, ledger);
-  const missing = run(p, ['check', '--video']);
-  assert.notEqual(missing.status, 0);
-  assert.match(missing.stderr, /video\.review is required/);
-  ledger = readLedger(p);
-  ledger.video.review = savedReview;
-  writeLedger(p, ledger);
-  writeNarration(p, [
-    {id: 'n1', text: '第一事实。', read: '第一事实。', gap: 0.1},
-    {id: 'n2', text: '第二事实。', read: '第二事实。', gap: 0.1},
-    {id: 'n3', text: '我改过的观点。', read: '我改过的观点。', gap: 0.1},
-  ]);
-  const stale = run(p, ['check', '--video']);
-  assert.notEqual(stale.status, 0);
-  assert.match(stale.stderr, /segment text concatenation|video\.review\.contentDigest/);
-  fs.rmSync(p, {recursive: true, force: true});
+test('source download rejects an HTML error page served for a .pdf URL', async () => {
+  const {server, port} = await startServer((req, res) => {
+    res.writeHead(200, {'content-type': 'text/html'});
+    res.end('<!doctype html><html><body>login required</body></html>');
+  });
+  const p = newProject();
+  try {
+    const spec = writeJson(p, 'spec-download-html.json', downloadSpec('s-html', `http://127.0.0.1:${port}/fake.pdf`));
+    const r = await runAsync(p, ['source', '--spec', spec, '--timeout', '5', '--retries', '0'], {...process.env, NO_PROXY: '*', no_proxy: '*', HTTP_PROXY: '', HTTPS_PROXY: '', ALL_PROXY: ''});
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /not a PDF/);
+    assert.ok(!fs.existsSync(path.join(p, '.dsh', 'evidence', 's-html', 'fake.pdf')));
+  } finally {
+    await closeServer(server);
+    fs.rmSync(p, {recursive: true, force: true});
+  }
 });
 
-test('video review must explicitly check the spoken read', async () => {
-  const p = await validVideoProject();
-  const ledger = readLedger(p);
-  delete ledger.video.review.readChecked;
-  writeLedger(p, ledger);
-  const r = run(p, ['check', '--video']);
-  assert.notEqual(r.status, 0);
-  assert.match(r.stderr, /readChecked/);
-  fs.rmSync(p, {recursive: true, force: true});
-});
-
-test('cite emits the same source set for video coverage', async () => {
-  const p = await validVideoProject();
-  const r = run(p, ['cite', '--video', '--format', 'json']);
-  assert.equal(r.status, 0, r.stderr + r.stdout);
-  const data = JSON.parse(r.stdout);
-  assert.equal(data.video, true);
-  assert.equal(data.sources.length, 1);
-  assert.equal(data.sources[0].id, 's1');
-  assert.match(data.sources[0].citation, /Fixture s1/);
-  assert.deepEqual(data.sources[0].usedBy.sort(), ['c1', 'c2']);
-  fs.rmSync(p, {recursive: true, force: true});
+test('source download timeout fails boundedly', async () => {
+  const {server, port} = await startServer((req, res) => {
+    setTimeout(() => {
+      res.writeHead(200, {'content-type': 'text/plain'});
+      res.end('late');
+    }, 2000);
+  });
+  const p = newProject();
+  try {
+    const spec = writeJson(p, 'spec-download-timeout.json', downloadSpec('s-slow', `http://127.0.0.1:${port}/slow.txt`));
+    const started = Date.now();
+    const r = await runAsync(p, ['source', '--spec', spec, '--timeout', '0.5', '--retries', '0'], {...process.env, NO_PROXY: '*', no_proxy: '*', HTTP_PROXY: '', HTTPS_PROXY: '', ALL_PROXY: ''});
+    const elapsed = Date.now() - started;
+    assert.notEqual(r.status, 0);
+    assert.ok(elapsed < 5000, `timeout took too long: ${elapsed}ms`);
+    assert.match(r.stderr, /timeout|aborted|download failed/i);
+  } finally {
+    await closeServer(server);
+    fs.rmSync(p, {recursive: true, force: true});
+  }
 });

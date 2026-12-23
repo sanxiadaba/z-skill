@@ -3,20 +3,22 @@
 param(
     [switch]$Check,
     [switch]$Force,
-    [switch]$NoAgents
+    [switch]$NoAgents,
+    [switch]$NoShotcraft
 )
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = $PSScriptRoot
 . (Join-Path $repoRoot 'scripts\zskill-common.ps1')
 $skillNames = Get-SkillNames -RepoRoot $repoRoot
-$dshHome = Join-Path $env:USERPROFILE '.dsh'
+$dshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
 $skillsRoot = Join-Path $dshHome 'skills'
 $agentsPath = Join-Path $dshHome 'AGENTS.md'
 $rulesPath = Join-Path $repoRoot 'rules\AGENTS.md'
 $browserApp = Join-Path (Join-Path $dshHome 'browser') 'app'
 $browserAppSrc = Join-Path $repoRoot 'skills\edge-browser\app'
 $machineDir = Join-Path $dshHome 'machine'
+$shotcraftDir = if ($env:VIDEO_SHOTCRAFT_DIR) { $env:VIDEO_SHOTCRAFT_DIR } else { Join-Path (Split-Path -Parent $repoRoot) 'video-shotcraft' }
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $backupDir = $null
 
@@ -159,6 +161,17 @@ function Set-EdgeAppLink {
     Write-Host "installed browser app: $browserApp -> $src"
 }
 
+function Ensure-Shotcraft {
+    if ($NoShotcraft) {
+        Write-Host 'skipped video-shotcraft (-NoShotcraft)'
+        return
+    }
+    $script = Join-Path $repoRoot 'skills\video-director\scripts\shotcraft.mjs'
+    if (-not (Test-Path -LiteralPath $script)) { throw "shotcraft tool missing: $script" }
+    & node $script ensure
+    if ($LASTEXITCODE -ne 0) { throw 'video-shotcraft ensure failed (fix the error above, or re-run with -NoShotcraft to skip)' }
+}
+
 function Check-Installed {
     $errors = @()
     $warnings = @()
@@ -190,6 +203,19 @@ function Check-Installed {
         else {
             $target = @($item.Target) | Where-Object { $_ } | Select-Object -First 1
             if (-not (Test-SamePath $target $browserAppSrc)) { $errors += "browser app points elsewhere: $target" }
+        }
+    }
+    if (-not $NoShotcraft) {
+        $shotcraftLink = Join-Path $skillsRoot 'video-shotcraft'
+        if (-not (Test-Path -LiteralPath $shotcraftLink)) { $errors += "missing video-shotcraft junction: $shotcraftLink (run install.ps1 without -NoShotcraft)" }
+        else {
+            $item = Get-Item -LiteralPath $shotcraftLink -Force
+            if ($item.LinkType -notin @('Junction', 'SymbolicLink')) { $errors += "video-shotcraft is a real directory: $shotcraftLink" }
+            else {
+                $target = @($item.Target) | Where-Object { $_ } | Select-Object -First 1
+                if (-not (Test-SamePath $target $shotcraftDir)) { $errors += "video-shotcraft points elsewhere: $target (expected $shotcraftDir)" }
+                if (-not (Test-Path -LiteralPath (Join-Path $shotcraftLink 'SKILL.md'))) { $errors += "video-shotcraft SKILL.md missing via junction: $shotcraftLink" }
+            }
         }
     }
     foreach ($name in @('README.md', 'skills.md', 'browser.md')) {
@@ -239,6 +265,7 @@ try {
     foreach ($name in $skillNames) {
         Ensure-Junction -Name $name -Source (Join-Path $repoRoot (Join-Path 'skills' $name)) -Destination (Join-Path $skillsRoot $name)
     }
+    Ensure-Shotcraft
     Set-RootAgentsLink
     Ensure-MachineStubs
     Set-EdgeAppLink

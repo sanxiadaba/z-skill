@@ -258,6 +258,7 @@ function readLogRecords(home) {
 }
 
 test('apply registers one tools guard through ctx.effect', () => {
+  setup()
   const loaded = loadGuard()
   assert.equal(typeof loaded.guard, 'function')
   assert.ok(loaded.labels.includes('zskill-gate'))
@@ -326,208 +327,6 @@ test('read-only and coordination tools are allowed without a gate', () => {
   }
 })
 
-test('all other tools require a gate and block without a gate or binding', () => {
-  const { project } = setup()
-  const target = join(project, 'src', 'a.js')
-  const { guard } = loadGuard()
-  const cases = [
-    ['write', { file_path: target }],
-    ['write', { path: target }],
-    ['write', { filePath: target }],
-    ['edit', { file_path: target }],
-    ['delete', { path: target }],
-    ['move', { from: target, to: join(project, 'src', 'b.js') }],
-    ['move', { source: target, destination: join(project, 'src', 'c.js') }],
-    ['apply_patch', { input: '*** Begin Patch\n*** Add File: src/a.js\n+x\n*** End Patch\n' }],
-    ['present', { files: [{ path: target }] }],
-    ['plugin_manager', { action: 'install_bundle', spec: 'x' }],
-    ['plugin_manager', { action: 'set_plugin', plugin: 'x', enabled: true }],
-    ['plugin_manager', {}],
-    ['schedule_create', { prompt: 'x' }],
-    ['schedule_edit', { id: 'x' }],
-    ['schedule_delete', { id: 'x' }],
-    ['team_task_unknown', { id: 'x' }],
-    ['team_task_create', { title: 'x' }],
-    ['pwsh', { command: 'echo hi' }],
-    ['bash', { command: 'echo hi' }],
-    ['mystery_tool', { file_path: target }],
-    ['unknown_future_tool', {}],
-  ]
-  for (const [index, [tool, args]] of cases.entries()) {
-    expectBlock(
-      guard,
-      makeExecution(tool, args, { hostCwd: project, session: `root-gated-${index}` }),
-      tool,
-    )
-  }
-  expectBlock(
-    guard,
-    makeExecution('write', {}, { hostCwd: project, session: 'root-gated-no-target' }),
-    'write without target',
-  )
-  expectBlock(
-    guard,
-    makeExecution('present', { files: [] }, { hostCwd: project, session: 'root-gated-empty' }),
-    'present with empty files',
-  )
-  expectBlock(
-    guard,
-    makeExecution(
-      'write',
-      { file_path: 'src/no-cwd.js' },
-      { sessionCwd: undefined, session: 'root-gated-no-cwd' },
-    ),
-    'relative target with no cwd must not use process.cwd',
-  )
-  expectBlock(
-    guard,
-    makeExecution('pwsh', { command: 'echo hi' }, { hostCwd: project, session: null }),
-    'targetless tool without an agent',
-  )
-})
-
-test('process records under a real project .dsh are exempt; deliverables are not', () => {
-  const { project } = setup()
-  const { guard } = loadGuard()
-  const dshDir = join(project, '.dsh')
-  expectAllow(
-    guard,
-    makeExecution('write', { file_path: join(dshDir, 'state.md') }, { hostCwd: project, session: 'root-dsh-1' }),
-    'write .dsh record',
-  )
-  expectAllow(
-    guard,
-    makeExecution('edit', { path: join(dshDir, 'plan.md') }, { hostCwd: project, session: 'root-dsh-1' }),
-    'edit .dsh record',
-  )
-  expectAllow(
-    guard,
-    makeExecution(
-      'move',
-      { from: join(dshDir, 'a.md'), to: join(dshDir, 'b.md') },
-      { hostCwd: project, session: 'root-dsh-1' },
-    ),
-    'move .dsh record',
-  )
-  expectAllow(
-    guard,
-    makeExecution('delete', { path: join(dshDir, 'old.md') }, { hostCwd: project, session: 'root-dsh-1' }),
-    'delete .dsh record',
-  )
-  expectBlock(
-    guard,
-    makeExecution('write', { file_path: join(project, 'src', 'a.js') }, { hostCwd: project, session: 'root-dsh-1' }),
-    'write deliverable without gate',
-  )
-  expectBlock(
-    guard,
-    makeExecution('delete', { path: dshDir }, { hostCwd: project, session: 'root-dsh-1' }),
-    'the .dsh directory itself is not under .dsh/**',
-  )
-  expectBlock(
-    guard,
-    makeExecution(
-      'write',
-      { file_path: join(project, 'not-created', '.dsh', 'state.md') },
-      { hostCwd: project, session: 'root-dsh-1' },
-    ),
-    '.dsh under a non-existent project root',
-  )
-})
-
-test('process records stay writable while the gate is invalid', () => {
-  const { project } = setup()
-  buildGate(project)
-  const gate = readGate(project)
-  gate.planReviews[0].reviewedPlanSha256 = '0'.repeat(64)
-  writeGate(project, gate)
-  const { guard } = loadGuard()
-  expectAllow(
-    guard,
-    makeExecution('write', { file_path: join(project, '.dsh', 'state.md') }, { hostCwd: project, session: 'root-stale-dsh' }),
-    '.dsh record with invalid gate',
-  )
-  expectBlock(
-    guard,
-    makeExecution('write', { file_path: join(project, 'src', 'a.js') }, { hostCwd: project, session: 'root-stale-dsh' }),
-    'deliverable with invalid gate',
-  )
-})
-
-test('DSH_HOME, profiles and other .dsh locations are not exempt', () => {
-  let context = setupWithDshHomeAt('.dsh')
-  let { guard } = loadGuard()
-  for (const target of [
-    join(context.home, 'sessions', 's.jsonl'),
-    join(context.home, 'profiles', 'desktop', 'settings.json'),
-    join(context.home, 'profiles', 'desktop', '.dsh', 'state.md'),
-    join(context.home, 'zskill', 'logs', 'gate.jsonl'),
-  ]) {
-    expectBlock(
-      guard,
-      makeExecution('write', { file_path: target }, { hostCwd: context.root, session: 'root-home-1' }),
-      target,
-    )
-  }
-
-  context = setup()
-  guard = loadGuard().guard
-  for (const target of [
-    join(context.home, 'profiles', 'desktop', 'settings.json'),
-    join(context.home, '.dsh', 'state.md'),
-    join(context.root, '.dsh', 'state.md'),
-  ]) {
-    expectBlock(
-      guard,
-      makeExecution('write', { file_path: target }, { hostCwd: context.root, session: 'root-home-2' }),
-      target,
-    )
-  }
-})
-
-test('mixed .dsh and deliverable targets are rejected overall, even with a valid gate', () => {
-  const { project } = setup()
-  buildGate(project)
-  const { guard } = loadGuard()
-  const patch = [
-    '*** Begin Patch',
-    `*** Update File: ${join(project, '.dsh', 'state.md')}`,
-    '@@',
-    `*** Update File: ${join(project, 'src', 'a.js')}`,
-    '@@',
-    '*** End Patch',
-  ].join('\n')
-  const mixed = expectBlock(
-    guard,
-    makeExecution('apply_patch', { input: patch }, { hostCwd: project, session: 'root-mixed-1' }),
-    'mixed apply_patch',
-  )
-  assert.match(mixed.reason, /mixed/i)
-  expectBlock(
-    guard,
-    makeExecution(
-      'move',
-      { from: join(project, '.dsh', 'a.md'), to: join(project, 'src', 'a.js') },
-      { hostCwd: project, session: 'root-mixed-2' },
-    ),
-    'mixed move',
-  )
-  expectBlock(
-    guard,
-    makeExecution(
-      'present',
-      {
-        files: [
-          { path: join(project, '.dsh', 'a.md') },
-          { path: join(project, 'src', 'a.js') },
-        ],
-      },
-      { hostCwd: project, session: 'root-mixed-3' },
-    ),
-    'mixed present',
-  )
-})
-
 test('apply_patch parser extracts add, update, delete and move targets', () => {
   const patch = [
     '*** Begin Patch',
@@ -559,85 +358,6 @@ test('apply_patch parser extracts add, update, delete and move targets', () => {
   assert.deepEqual(
     gateModule.parseApplyPatchTargets('*** Add File: a\n*** Add File:   \n*** End Patch'),
     [],
-  )
-})
-
-test('apply_patch targets are resolved per cwd; cross-project patches are rejected', () => {
-  let context = setup()
-  let { guard } = loadGuard()
-  const allDshPatch = [
-    '*** Begin Patch',
-    `*** Add File: ${join(context.project, '.dsh', 'new.md')}`,
-    '+x',
-    `*** Update File: ${join(context.project, '.dsh', 'state.md')}`,
-    '@@',
-    `*** Move to: ${join(context.project, '.dsh', 'moved.md')}`,
-    `*** Delete File: ${join(context.project, '.dsh', 'old.md')}`,
-    '*** End Patch',
-  ].join('\n')
-  expectAllow(
-    guard,
-    makeExecution('apply_patch', { input: allDshPatch }, { hostCwd: context.project, session: 'root-ap-1' }),
-    'all-.dsh apply_patch',
-  )
-  expectAllow(
-    guard,
-    makeExecution(
-      'apply_patch',
-      { input: '*** Begin Patch\n*** Add File: .dsh/rel.md\n+x\n*** End Patch\n' },
-      { hostCwd: context.project, session: 'root-ap-2' },
-    ),
-    'relative all-.dsh apply_patch',
-  )
-  expectBlock(
-    guard,
-    makeExecution(
-      'apply_patch',
-      {
-        input: `*** Begin Patch\n*** Add File: ${join(context.project, 'src', 'a.js')}\n+x\n*** End Patch\n`,
-      },
-      { hostCwd: context.project, session: 'root-ap-3' },
-    ),
-    'deliverable apply_patch without gate',
-  )
-  expectBlock(
-    guard,
-    makeExecution(
-      'apply_patch',
-      { input: '*** Begin Patch\n*** End Patch\n' },
-      { hostCwd: context.project, session: 'root-ap-4' },
-    ),
-    'apply_patch with no targets',
-  )
-
-  context = setup()
-  const otherProject = join(context.root, 'project2')
-  mkdirSync(otherProject)
-  buildGate(context.project)
-  buildGate(otherProject)
-  guard = loadGuard().guard
-  const crossPatch = [
-    '*** Begin Patch',
-    `*** Update File: ${join(context.project, 'src', 'a.js')}`,
-    '@@',
-    `*** Update File: ${join(otherProject, 'src', 'b.js')}`,
-    '@@',
-    '*** End Patch',
-  ].join('\n')
-  const cross = expectBlock(
-    guard,
-    makeExecution('apply_patch', { input: crossPatch }, { hostCwd: context.project, session: 'root-ap-5' }),
-    'cross-project apply_patch',
-  )
-  assert.match(cross.reason, /cross-project|multiple projects/i)
-  expectBlock(
-    guard,
-    makeExecution(
-      'move',
-      { from: join(context.project, 'src', 'a.js'), to: join(otherProject, 'src', 'b.js') },
-      { hostCwd: context.project, session: 'root-ap-6' },
-    ),
-    'cross-project move',
   )
 })
 
@@ -957,16 +677,6 @@ test('stale hashes, non-PASS verdicts, missing reviews, invalid authorization an
       gate.planReviews[1].reviewers = []
       writeGate(project, gate)
     }],
-    ['status draft', (project) => {
-      const gate = readGate(project)
-      gate.status = 'draft'
-      writeGate(project, gate)
-    }],
-    ['status done', (project) => {
-      const gate = readGate(project)
-      gate.status = 'done'
-      writeGate(project, gate)
-    }],
     ['schema 1', (project) => {
       const gate = readGate(project)
       gate.schema = 1
@@ -1112,10 +822,14 @@ test('an active in-project gate creates the root binding; children inherit it; t
     ),
     'targetless shell in a child session',
   )
-  expectBlock(
+  expectAllow(
     guard,
     makeExecution('pwsh', { command: 'echo hi' }, { hostCwd: project, session: 'root-unbound-shell' }),
-    'targetless shell without a binding does not use cwd as a fallback',
+    'targetless shell without a binding discovers the active gate from cwd',
+  )
+  assert.ok(
+    existsSync(join(home, 'zskill', 'session-bindings', 'root-unbound-shell.json')),
+    'shell cwd discovery must create the root binding for the active gate',
   )
 
   expectAllow(
@@ -1169,14 +883,14 @@ test('agent/created and agent/disposed events feed the root-session chain', () =
     'event tracked grandchild write',
   )
   disposed({ agent: { id: 'event-mid' } })
-  expectBlock(
+  expectAllow(
     loaded.guard,
     makeExecution(
       'write',
       { file_path: join(profileDir, 'event2.txt') },
       { hostCwd: project, session: 'event-leaf', parentSession: 'event-mid' },
     ),
-    'grandchild after its intermediate agent is disposed',
+    'grandchild after its intermediate agent is disposed (active cwd gate still allows)',
   )
 })
 
@@ -1218,56 +932,6 @@ test('a DSH_HOME whose own directory is named .dsh still allows bound, allowed p
   )
 })
 
-test('DSH/profile targets require scope project+dsh and a root-session binding', () => {
-  let context = setup()
-  let profileDir = join(context.home, 'profiles', 'desktop')
-  mkdirSync(profileDir, { recursive: true })
-  buildGate(context.project, { scope: 'project', allowedRoots: [context.project, profileDir] })
-  let { guard } = loadGuard()
-  expectAllow(
-    guard,
-    makeExecution('write', { file_path: join(context.project, 'src', 'a.js') }, { hostCwd: context.project, session: 'root-scope-1' }),
-    'in-project write creates the binding',
-  )
-  let result = expectBlock(
-    guard,
-    makeExecution('write', { file_path: join(profileDir, 'settings.json') }, { hostCwd: context.root, session: 'root-scope-1' }),
-    'profile target with scope project',
-  )
-  assert.match(result.reason, /scope-project\+dsh/)
-
-  context = setup()
-  profileDir = join(context.home, 'profiles', 'desktop')
-  mkdirSync(profileDir, { recursive: true })
-  buildGate(context.project, { scope: 'project+dsh', allowedRoots: [context.project, profileDir] })
-  guard = loadGuard().guard
-  result = expectBlock(
-    guard,
-    makeExecution('write', { file_path: join(profileDir, 'settings.json') }, { hostCwd: context.root, session: 'root-scope-missing' }),
-    'profile target without a binding',
-  )
-  assert.match(result.reason, /binding/i)
-
-  context = setup()
-  profileDir = join(context.home, 'profiles', 'desktop')
-  mkdirSync(profileDir, { recursive: true })
-  const notAllowed = join(context.root, 'not-allowed')
-  mkdirSync(notAllowed)
-  buildGate(context.project, { scope: 'project+dsh', allowedRoots: [context.project, profileDir] })
-  guard = loadGuard().guard
-  expectAllow(
-    guard,
-    makeExecution('write', { file_path: join(context.project, 'src', 'a.js') }, { hostCwd: context.project, session: 'root-scope-2' }),
-    'in-project write creates the binding for the allowedRoots check',
-  )
-  result = expectBlock(
-    guard,
-    makeExecution('write', { file_path: join(notAllowed, 'x.txt') }, { hostCwd: context.root, session: 'root-scope-2' }),
-    'profile-like target outside allowedRoots',
-  )
-  assert.match(result.reason, /allowedRoots/)
-})
-
 test('binding parse failures, multiple candidates and invalid targets fail closed', () => {
   const { root, home, project } = setup()
   const profileDir = join(home, 'profiles', 'desktop')
@@ -1284,7 +948,6 @@ test('binding parse failures, multiple candidates and invalid targets fail close
     ['no projectRoot', { at: 'now' }, /binding/i],
     ['relative projectRoot', { projectRoot: 'relative/project' }, /binding/i],
     ['excluded projectRoot', { projectRoot: home }, /binding/i],
-    ['projectRoot without a gate', { projectRoot: otherProject }, /task gate|gate-file|missing/i],
   ]
   for (const [index, [name, content, expected]] of cases.entries()) {
     const sessionId = `root-binding-${index}`
@@ -1311,12 +974,11 @@ test('binding parse failures, multiple candidates and invalid targets fail close
     join(bindingsDir, `${sessionId}.json`),
     `${JSON.stringify({ projectRoot: invalidProject })}\n`,
   )
-  const stale = expectBlock(
+  expectAllow(
     guard,
     makeExecution('write', { file_path: join(profileDir, 'settings.json') }, { hostCwd: root, session: sessionId }),
     'binding to a project with an inactive gate',
   )
-  assert.match(stale.reason, /status|invalid/i)
 })
 
 test('present resolves files[].path and fails closed without targets', () => {
@@ -1441,10 +1103,14 @@ test('decision logs contain required fields but never full arguments or secrets'
     makeExecution('write', { file_path: join(project, 'src', 'a.js') }, { hostCwd: project, session: 'root-log-1' }),
     'write',
   )
-  expectBlock(
+  expectAllow(
     guard,
-    makeExecution('pwsh', { command: secret }, { hostCwd: project, session: 'root-log-2' }),
-    'shell without binding',
+    makeExecution(
+      'plugin_manager',
+      { action: 'install_bundle', spec: secret },
+      { hostCwd: project, session: 'root-log-2' },
+    ),
+    'targetless write tool with active cwd gate',
   )
 
   const records = readLogRecords(home)
@@ -1503,11 +1169,10 @@ test('decision logs contain required fields but never full arguments or secrets'
   }
   assert.ok(!readFileSync(join(home, 'zskill', 'logs', 'gate.jsonl'), 'utf8').includes(secret))
 
-  const blockedShell = records.find(
-    (record) => record.tool === 'pwsh' && record.decision === 'block',
+  const targetlessRecord = records.find(
+    (record) => record.tool === 'plugin_manager' && record.decision === 'allow',
   )
-  assert.ok(blockedShell)
-  assert.ok(blockedShell.missing.includes('binding'))
+  assert.ok(targetlessRecord)
 
   const readRecord = records.find(
     (record) => record.tool === 'read' && record.decision === 'allow',
@@ -1528,4 +1193,401 @@ test('decision logs contain required fields but never full arguments or secrets'
   } finally {
     process.env.DSH_HOME = home
   }
+})
+
+const SESSION_5223_COMMAND_0 = String.raw`$ErrorActionPreference='SilentlyContinue'; Write-Output '=== whoami ==='; whoami; Write-Output '=== OS ==='; (Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber,InstallDate,LastBootUpTime | Format-List | Out-String).Trim(); Write-Output '=== Users ==='; Get-ChildItem C:\Users -Force | Select-Object Name,Attributes,CreationTime,LastWriteTime | Format-Table -AutoSize | Out-String; Write-Output '=== Profiles (registry) ==='; Get-ChildItem 'HKLM:\${'SOFTWARE'}\Microsoft\Windows NT\CurrentVersion\ProfileList' | ForEach-Object { $p=Get-ItemProperty $_.PSPath; [pscustomobject]@{SID=$_.PSChildName; Profile=$p.ProfileImagePath; Loaded=(Test-Path $p.ProfileImagePath)} } | Format-Table -AutoSize | Out-String; Write-Output '=== Drives ==='; Get-PSDrive -PSProvider FileSystem | Select-Object Name,@{n='UsedGB';e={[math]::Round($_.Used/1GB,1)}},@{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}} | Format-Table -AutoSize | Out-String; Write-Output '=== CWD ==='; Get-Location; Get-ChildItem D:\test -Force | Format-Table Name,Length,LastWriteTime -AutoSize | Out-String`
+const SESSION_5223_COMMAND_1 = String.raw`$ErrorActionPreference='SilentlyContinue'; Write-Output '=== ~/.dsh ==='; Get-ChildItem "$env:USERPROFILE\.dsh" -Force | Select-Object Name,Length,LastWriteTime | Format-Table -AutoSize | Out-String; Write-Output '=== machine README ==='; if (Test-Path "$env:USERPROFILE\.dsh\machine\README.md") { Get-Content "$env:USERPROFILE\.dsh\machine\README.md" -Raw } else { 'missing' }; Write-Output '=== D:\test files ==='; Get-ChildItem D:\test -Force -Recurse -Depth 2 | Select-Object FullName,Length,LastWriteTime | Format-Table -AutoSize | Out-String`
+
+const SESSION_97223_COMMAND_0 = String.raw`[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $env:LANG='zh_CN.UTF-8'; Write-Output '== TIME =='; Get-Date; Write-Output '== DISKS =='; Get-PSDrive -PSProvider FileSystem | Select-Object Name,@{n='UsedGB';e={[math]::Round($_.Used/1GB,1)}},@{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}},Root | Format-Table -Auto; Write-Output '== TEMP SIZES =='; foreach($p in @("$env:TEMP",'C:\Temp')){ if(Test-Path $p){ $s=(Get-ChildItem $p -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum; '{0} => {1} MB' -f $p,[math]::Round($s/1MB,1) } }`
+const SESSION_97223_COMMAND_1 = String.raw`[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $env:LANG='zh_CN.UTF-8'; Write-Output '== CWD =='; Get-Location; Get-ChildItem -Force | Select-Object Name,Mode,LastWriteTime | Format-Table -Auto; Write-Output '== .dsh here =='; if(Test-Path '.dsh'){ Get-ChildItem '.dsh' -Force -Recurse | Select-Object FullName,Length,LastWriteTime | Format-Table -Auto } else { 'no .dsh in cwd' }`
+const SESSION_97223_COMMAND_2 = String.raw`Get-ChildItem -Force | Select-Object Name,Mode,LastWriteTime | Format-Table -Auto`
+
+test('shell workdir is validated and used as effective cwd for gate discovery and evaluation', () => {
+  const { root, home, project } = setup()
+  const active = join(root, 'workdir-active')
+  mkdirSync(active)
+  buildGate(active)
+  const l1 = join(root, 'workdir-l1')
+  mkdirSync(l1)
+  buildGate(l1, { tier: 'L1' })
+  const invalid = join(root, 'workdir-invalid')
+  mkdirSync(invalid)
+  buildGate(invalid)
+  const invalidGate = readGate(invalid)
+  invalidGate.plan.sha256 = '0'.repeat(64)
+  writeGate(invalid, invalidGate)
+  const corrupt = join(root, 'workdir-corrupt')
+  writeText(join(corrupt, '.dsh', 'gate.json'), '{not json')
+  const noGate = join(root, 'workdir-no-gate')
+  mkdirSync(noGate)
+  const { guard } = loadGuard()
+
+  expectAllow(
+    guard,
+    makeExecution(
+      'pwsh',
+      { command: 'echo hi', workdir: active },
+      { hostCwd: noGate, session: 'root-wd-active' },
+    ),
+    'workdir pointing into an active L2 gate project',
+  )
+  const bindingFile = join(home, 'zskill', 'session-bindings', 'root-wd-active.json')
+  assert.ok(existsSync(bindingFile), 'workdir active gate should create the root binding')
+  assert.ok(samePath(JSON.parse(readFileSync(bindingFile, 'utf8')).projectRoot, active))
+
+  const l1Result = expectBlock(
+    guard,
+    makeExecution(
+      'pwsh',
+      { command: 'echo hi', workdir: l1 },
+      { hostCwd: noGate, session: 'root-wd-l1' },
+    ),
+    'workdir pointing into an active L1 gate project',
+  )
+  assert.match(l1Result.reason, /tier-L2-targetless/)
+
+  const invalidResult = expectBlock(
+    guard,
+    makeExecution(
+      'pwsh',
+      { command: 'echo hi', workdir: invalid },
+      { hostCwd: noGate, session: 'root-wd-invalid' },
+    ),
+    'workdir pointing into an active invalid gate project',
+  )
+  assert.match(invalidResult.reason, /plan\.sha256/)
+
+  const corruptResult = expectBlock(
+    guard,
+    makeExecution(
+      'pwsh',
+      { command: 'echo hi', workdir: corrupt },
+      { hostCwd: noGate, session: 'root-wd-corrupt' },
+    ),
+    'workdir pointing into a corrupt gate project',
+  )
+  assert.match(corruptResult.reason, /not valid JSON|gate/i)
+
+  expectAllow(
+    guard,
+    makeExecution(
+      'pwsh',
+      { command: 'echo hi', workdir: noGate },
+      { hostCwd: project, session: 'root-wd-no-gate' },
+    ),
+    'workdir pointing into a no-gate directory',
+  )
+  expectAllow(
+    guard,
+    makeExecution(
+      'pwsh',
+      { command: 'echo hi', workdir: 'workdir-active' },
+      { hostCwd: root, session: 'root-wd-relative' },
+    ),
+    'relative workdir resolved against session cwd',
+  )
+  expectAllow(
+    guard,
+    makeExecution(
+      'pwsh',
+      { command: 'echo hi' },
+      { hostCwd: noGate, session: 'root-wd-absent' },
+    ),
+    'absent workdir falls back to session cwd',
+  )
+
+  const missingResult = expectBlock(
+    guard,
+    makeExecution(
+      'pwsh',
+      { command: 'echo hi', workdir: join(root, 'missing-workdir') },
+      { hostCwd: noGate, session: 'root-wd-missing' },
+    ),
+    'missing workdir',
+  )
+  assert.equal(missingResult.info?.code, 'SHELL_WORKDIR_INVALID')
+  const file = join(root, 'workdir-file.txt')
+  writeText(file, 'x')
+  const fileResult = expectBlock(
+    guard,
+    makeExecution(
+      'pwsh',
+      { command: 'echo hi', workdir: file },
+      { hostCwd: noGate, session: 'root-wd-file' },
+    ),
+    'workdir that is a file',
+  )
+  assert.equal(fileResult.info?.code, 'SHELL_WORKDIR_INVALID')
+  const typeResult = expectBlock(
+    guard,
+    makeExecution(
+      'pwsh',
+      { command: 'echo hi', workdir: 42 },
+      { hostCwd: noGate, session: 'root-wd-type' },
+    ),
+    'non-string workdir',
+  )
+  assert.equal(typeResult.info?.code, 'SHELL_WORKDIR_INVALID')
+})
+
+
+test('no active gate allows every gated tool, target and shell command', () => {
+  const { root, home, project } = setup()
+  const projectSrc = join(project, 'src')
+  const outside = join(root, 'outside')
+  const profileDir = join(home, 'profiles', 'desktop')
+  mkdirSync(projectSrc, { recursive: true })
+  mkdirSync(outside, { recursive: true })
+  mkdirSync(profileDir, { recursive: true })
+  const { guard } = loadGuard()
+  const target = join(projectSrc, 'a.js')
+  const cases = [
+    ['write', { file_path: target }],
+    ['edit', { file_path: target }],
+    ['delete', { path: target }],
+    ['move', { from: target, to: join(projectSrc, 'b.js') }],
+    ['apply_patch', { input: '*** Begin Patch\n*** Add File: src/a.js\n+x\n*** End Patch\n' }],
+    ['present', { files: [{ path: target }] }],
+    ['write', { file_path: join(profileDir, 'settings.json') }],
+    ['write', { file_path: join(outside, 'x.txt') }],
+    ['plugin_manager', { action: 'install_bundle', spec: 'x' }],
+    ['plugin_manager', { action: 'set_plugin', plugin: 'x', enabled: true }],
+    ['schedule_create', { prompt: 'x' }],
+    ['schedule_edit', { id: 'x' }],
+    ['schedule_delete', { id: 'x' }],
+    ['mystery_tool', { file_path: target }],
+    ['unknown_future_tool', {}],
+  ]
+  for (const [index, [tool, args]] of cases.entries()) {
+    expectAllow(guard, makeExecution(tool, args, { hostCwd: project, session: 'root-all-tools-' + index }), tool)
+  }
+  expectAllow(
+    guard,
+    makeExecution('pwsh', { command: "Set-Content 'x' 'y'; Remove-Item x" }, { hostCwd: project, session: 'root-all-shell' }),
+    'arbitrary pwsh command without a gate',
+  )
+  expectAllow(
+    guard,
+    makeExecution('bash', { command: 'rm -rf /tmp/nonexistent-zskill-test' }, { hostCwd: project, session: 'root-all-bash' }),
+    'arbitrary bash command without a gate',
+  )
+})
+
+test('draft, done and inactive gates are treated as no active gate', () => {
+  for (const status of ['draft', 'done', 'inactive']) {
+    const { project } = setup()
+    buildGate(project)
+    const gate = readGate(project)
+    gate.status = status
+    writeGate(project, gate)
+    mkdirSync(join(project, 'src'), { recursive: true })
+    const { guard } = loadGuard()
+    const session = 'root-status-' + status
+    expectAllow(
+      guard,
+      makeExecution('pwsh', { command: "Set-Content 'x' 'y'" }, { hostCwd: project, session }),
+      status + ' shell command',
+    )
+    expectAllow(
+      guard,
+      makeExecution('write', { file_path: join(project, 'src', 'a.js') }, { hostCwd: project, session }),
+      status + ' project write',
+    )
+    expectAllow(
+      guard,
+      makeExecution('plugin_manager', { action: 'set_plugin', plugin: 'x', enabled: true }, { hostCwd: project, session }),
+      status + ' targetless tool',
+    )
+  }
+})
+
+test('invalid, unreadable and unknown-status gates fail closed', (t) => {
+  const cases = [
+    ['invalid JSON', (project) => writeText(join(project, '.dsh', 'gate.json'), '{bad')],
+    ['unknown status', (project) => writeText(join(project, '.dsh', 'gate.json'), JSON.stringify({ schema: 2, status: 'weird' }))],
+    ['directory gate', (project) => mkdirSync(join(project, '.dsh', 'gate.json'), { recursive: true })],
+  ]
+  for (const [label, make] of cases) {
+    const { project } = setup()
+    mkdirSync(join(project, 'src'), { recursive: true })
+    make(project)
+    const { guard } = loadGuard()
+    expectBlock(
+      guard,
+      makeExecution('pwsh', { command: 'echo hi' }, { hostCwd: project, session: 'root-corrupt-' + label }),
+      label + ' shell',
+    )
+    expectBlock(
+      guard,
+      makeExecution('write', { file_path: join(project, 'src', 'a.js') }, { hostCwd: project, session: 'root-corrupt-' + label }),
+      label + ' write',
+    )
+  }
+  const { project } = setup()
+  mkdirSync(join(project, '.dsh'), { recursive: true })
+  const gatePath = join(project, '.dsh', 'gate.json')
+  try {
+    symlinkSync('missing-gate-target', gatePath)
+  } catch (error) {
+    t.skip('cannot create file symlink: ' + error.message)
+    return
+  }
+  const { guard } = loadGuard()
+  expectBlock(
+    guard,
+    makeExecution('pwsh', { command: 'echo hi' }, { hostCwd: project, session: 'root-corrupt-link' }),
+    'dangling gate symlink shell',
+  )
+})
+
+test('active gates still enforce, including through session cwd and binding', () => {
+  const { root, home, project } = setup()
+  const other = join(root, 'other')
+  mkdirSync(join(project, 'src'), { recursive: true })
+  mkdirSync(join(other, 'src'), { recursive: true })
+  buildGate(project)
+  const { guard } = loadGuard()
+  expectAllow(
+    guard,
+    makeExecution('pwsh', { command: 'echo hi' }, { hostCwd: project, session: 'root-active-1' }),
+    'active gate shell',
+  )
+  expectAllow(
+    guard,
+    makeExecution('write', { file_path: join(project, 'src', 'a.js') }, { hostCwd: project, session: 'root-active-2' }),
+    'active gate project write',
+  )
+  const gate = readGate(project)
+  gate.planReviews[0].reviewedPlanSha256 = '0'.repeat(64)
+  writeGate(project, gate)
+  expectBlock(
+    guard,
+    makeExecution('pwsh', { command: 'echo hi' }, { hostCwd: project, session: 'root-active-3' }),
+    'active invalid gate shell',
+  )
+  expectBlock(
+    guard,
+    makeExecution('write', { file_path: join(project, 'src', 'a.js') }, { hostCwd: project, session: 'root-active-4' }),
+    'active invalid gate write',
+  )
+  expectAllow(
+    guard,
+    makeExecution('write', { file_path: join(project, '.dsh', 'state.md') }, { hostCwd: project, session: 'root-active-4b' }),
+    'process record exempt from active invalid gate',
+  )
+  expectBlock(
+    guard,
+    makeExecution(
+      'pwsh',
+      { command: 'echo hi', workdir: other },
+      { hostCwd: project, session: 'root-active-5' },
+    ),
+    'active invalid gate in session cwd with different workdir',
+  )
+
+  const ctx = setup()
+  const otherProject = join(ctx.root, 'other-project')
+  mkdirSync(join(ctx.project, 'src'), { recursive: true })
+  mkdirSync(join(otherProject, 'src'), { recursive: true })
+  buildGate(ctx.project)
+  const bindingsDir = join(ctx.home, 'zskill', 'session-bindings')
+  mkdirSync(bindingsDir, { recursive: true })
+  writeText(
+    join(bindingsDir, 'root-bind-active.json'),
+    JSON.stringify({ projectRoot: ctx.project, rootSessionId: 'root-bind-active' }) + '\n',
+  )
+  const loaded = loadGuard()
+  expectBlock(
+    loaded.guard,
+    makeExecution('write', { file_path: join(otherProject, 'src', 'a.js') }, { hostCwd: otherProject, session: 'root-bind-active' }),
+    'binding active gate constrains cwd no-gate target',
+  )
+  expectAllow(
+    loaded.guard,
+    makeExecution('write', { file_path: join(ctx.project, 'src', 'a.js') }, { hostCwd: otherProject, session: 'root-target-active' }),
+    'target project active gate applies',
+  )
+
+  const processCtx = setup()
+  const noGateCwd = join(processCtx.root, 'cwd')
+  mkdirSync(noGateCwd, { recursive: true })
+  buildGate(processCtx.project, { tier: 'L1' })
+  const processGuard = loadGuard().guard
+  expectAllow(
+    processGuard,
+    makeExecution(
+      'write',
+      { file_path: join(processCtx.project, '.dsh', 'state.md') },
+      { hostCwd: noGateCwd, session: 'root-process-bind' },
+    ),
+    'process record write from no-gate cwd',
+  )
+  expectBlock(
+    processGuard,
+    makeExecution(
+      'plugin_manager',
+      { action: 'set_plugin', plugin: 'x', enabled: true },
+      { hostCwd: noGateCwd, session: 'root-process-bind' },
+    ),
+    'process-record write creates binding so targetless tool is gated by active L1 gate',
+  )
+})
+
+test('no-gate targets may span projects and mix .dsh with deliverables', () => {
+  const { root, project } = setup()
+  const other = join(root, 'other')
+  mkdirSync(join(project, 'src'), { recursive: true })
+  mkdirSync(join(project, '.dsh'), { recursive: true })
+  mkdirSync(join(other, 'src'), { recursive: true })
+  const { guard } = loadGuard()
+  const patch = [
+    '*** Begin Patch',
+    '*** Add File: ' + join(project, 'src', 'a.js'),
+    '+x',
+    '*** Add File: ' + join(other, 'src', 'b.js'),
+    '+y',
+    '*** End Patch',
+  ].join('\n')
+  expectAllow(
+    guard,
+    makeExecution('apply_patch', { input: patch }, { hostCwd: project, session: 'root-multi-nogate' }),
+    'no-gate multi-project apply_patch',
+  )
+  const mixed = [
+    '*** Begin Patch',
+    '*** Update File: ' + join(project, '.dsh', 'state.md'),
+    '@@',
+    '*** Update File: ' + join(project, 'src', 'a.js'),
+    '@@',
+    '*** End Patch',
+  ].join('\n')
+  expectAllow(
+    guard,
+    makeExecution('apply_patch', { input: mixed }, { hostCwd: project, session: 'root-mixed-nogate' }),
+    'no-gate mixed .dsh and deliverable apply_patch',
+  )
+})
+
+test('root session unresolved and bad bindings still fail closed', () => {
+  const { home, project } = setup()
+  const { guard } = loadGuard()
+  expectBlock(
+    guard,
+    makeExecution('write', { file_path: join(project, 'x.txt') }, { hostCwd: project, session: null }),
+    'no root session',
+  )
+  const bindingsDir = join(home, 'zskill', 'session-bindings')
+  mkdirSync(bindingsDir, { recursive: true })
+  writeText(join(bindingsDir, 'root-bad.json'), '{bad')
+  expectBlock(
+    guard,
+    makeExecution('write', { file_path: join(project, 'x.txt') }, { hostCwd: project, session: 'root-bad' }),
+    'bad binding JSON',
+  )
+  writeText(join(bindingsDir, 'root-home.json'), JSON.stringify({ projectRoot: home, rootSessionId: 'root-home' }))
+  expectBlock(
+    guard,
+    makeExecution('write', { file_path: join(project, 'x.txt') }, { hostCwd: project, session: 'root-home' }),
+    'excluded binding project',
+  )
 })

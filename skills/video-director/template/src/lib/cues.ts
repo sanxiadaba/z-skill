@@ -2,7 +2,20 @@ import timeline from '../data/timeline.json';
 
 export type Word = {f: number; d?: number; text: string};
 export type Sub = {start: number; end: number; text: string};
-export type Line = {id: string; sec?: number; text: string; start: number; dur: number; end: number; words: Word[]; subs: Sub[]};
+export type CharTiming = {ch: string; start: number; end: number; highlight: boolean};
+export type Line = {
+  id: string;
+  sec?: number;
+  text: string;
+  start: number;
+  dur: number;
+  end: number;
+  words: Word[];
+  subs: Sub[];
+  explainChars?: boolean;
+  codeChars?: string;
+  char_timeline?: CharTiming[];
+};
 
 export const TOTAL = timeline.totalFrames;
 export const LINES = timeline.lines as Line[];
@@ -78,3 +91,27 @@ export const w = (id: string, i: number): number => {
 
 export const SUBS: Sub[] = LINES.flatMap((l) => l.subs ?? [{start: l.start, end: l.end, text: l.text}]);
 export const currentSub = (frame: number): Sub | undefined => SUBS.find((s) => frame >= s.start && frame < s.end);
+
+/**
+ * Per-character frames of a cue that declares explainChars/char_timeline.
+ * Frames in timeline.json are relative to the cue start (like words); this
+ * helper returns absolute frames. Returns [] when the cue has no semantic
+ * char timeline; check.mjs requires explainChars cues to carry one and the
+ * scene to consume it.
+ */
+export const charFrames = (id: string): CharTiming[] => {
+  const l = line(id);
+  return (l.char_timeline ?? []).map((c) => ({
+    ch: c.ch,
+    start: l.start + c.start,
+    end: l.start + c.end,
+    highlight: !!c.highlight,
+  }));
+};
+
+/** Characters already revealed at `frame` (progress from the semantic timeline). */
+export const charsAt = (id: string, frame: number): CharTiming[] => charFrames(id).filter((c) => frame >= c.start);
+
+/** The character being explained at `frame` (its highlight window), if any. */
+export const highlightedAt = (id: string, frame: number): CharTiming | undefined =>
+  charFrames(id).find((c) => c.highlight && frame >= c.start && frame < c.end);
